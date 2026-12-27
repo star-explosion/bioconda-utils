@@ -1,0 +1,137 @@
+name: Exercise autobump workers and cancellation alongside configuration and fixture changes
+on:
+  push:
+    branches: ['verify/ready-integration-34bb4fc']
+permissions:
+  contents: read
+jobs:
+  graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build temporary combined trees from pinned proposals
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME=check GIT_COMMITTER_NAME=check GIT_AUTHOR_EMAIL=check@example.invalid GIT_COMMITTER_EMAIL=check@example.invalid
+          tip=$(git rev-parse HEAD)
+          base=$(git rev-parse HEAD^)
+          test "$tip" = 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          test "$base" = 83dcd4ae72328c47965fc98c93d07484389ffa5e
+          git fetch --no-tags https://github.com/bioconda/bioconda-utils.git refs/pull/1149/merge:refs/sim/1149 refs/pull/1194/merge:refs/sim/1194
+          test "$(git rev-parse refs/sim/1149)" = 03d4d8aebe889052d38d244f609fa01954a2fbf4
+          test "$(git rev-parse refs/sim/1194)" = 2016f95719dc35c22ac20a22feef4eef703e3f05
+          for ref in refs/sim/1149 refs/sim/1194; do test "$(git rev-parse "$ref^1")" = "$base"; done
+          up=$(git merge-tree --write-tree refs/sim/1149 refs/sim/1194)
+          control=$(git commit-tree "$up" -p refs/sim/1149 -p refs/sim/1194 -m 'Test proposed upstream changes together')
+          git diff --stat "$base" "$control"
+          git diff --exit-code "$base" "$control" -- .github pixi.toml pixi.lock justfile
+          merged=$(git merge-tree --write-tree "$control" "$tip")
+          git switch --detach "$(git commit-tree "$merged" -p "$control" -p "$tip" -m 'Test candidate on the same changes')"
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'bioconda_utils/autobump.py\ntest/test_recipe_graph_source.py')"
+          diff -u <(git diff "$base" "$tip" | grep -E '^[+-]' ) <(git diff HEAD^ HEAD | grep -E '^[+-]' )
+          echo "MERGE control $up candidate $merged"
+      - uses: prefix-dev/setup-pixi@v0
+        with:
+          manifest-path: pixi.toml
+          pixi-version: latest
+          environments: default
+      - name: Run focused scheduler, graph, scanner and pipeline tests
+        run: |
+          pixi run install
+          pixi run python -m pytest -q -ra test/test_recipe_graph_source.py test/test_graphcache.py test/test_autobump.py test/test_aiopipe.py
+          git diff --exit-code HEAD -- bioconda_utils test
+      - name: Test workers, early completion, skip reasons, cancellation and retry on both revisions
+        env:
+          PYTHONHASHSEED: '0'
+        run: |
+          git show HEAD^:bioconda_utils/autobump.py > bioconda_utils/prior_scheduler.py
+          pixi run python -u - <<'PY'
+          import asyncio, logging, platform, random
+          from pathlib import Path
+          import networkx as nx
+          from bioconda_utils import autobump as candidate, prior_scheduler as control
+          from bioconda_utils.aiopipe import EndProcessingItem
+          from bioconda_utils.recipe import Recipe
+          logging.disable(logging.WARNING)
+          for m,name in [(candidate,'autobump'),(control,'prior_scheduler')]:
+              assert Path(m.__file__).samefile('bioconda_utils/'+name+'.py')
+          print('ENV',platform.python_version(),nx.__version__)
+          class Skipped(EndProcessingItem):
+              template='excluded for the test'
+          async def check(module,threads,shuffle,seed):
+              rng=random.Random(seed)
+              nodes=[Recipe(Path.cwd()/('pkg%d'%i),Path.cwd()) for i in range(72)]
+              ix={r:i for i,r in enumerate(nodes)}
+              g=nx.DiGraph()
+              g.add_nodes_from(nodes)
+              g.add_edges_from((nodes[p],nodes[child]) for child in range(10,len(nodes))
+                               for p in rng.sample(range(child),rng.randrange(1,5)))
+              g.add_edges_from((nodes[i],nodes[71]) for i in range(71))
+              predecessors={r:set(g.predecessors(r)) for r in nodes}
+              snapshot=list(g.nodes),set(g.edges)
+              source=object.__new__(module.RecipeGraphSource)
+              source.dag=g
+              source.shuffle=shuffle
+              random.seed(seed)
+              finished=set()
+              started=[]
+              invalid=[]
+              gate=asyncio.Event()
+              stalled=asyncio.Event()
+              class Probe(module.Filter):
+                  async def apply(self,r):
+                      if r in started or not predecessors[r]<=finished:
+                          invalid.append(ix[r])
+                      started.append(r)
+                      if len(started)>4 and not gate.is_set():
+                          stalled.set()
+                          await gate.wait()
+                      for _ in range((ix[r]*7+seed)%5):
+                          await asyncio.sleep(0)
+                      finished.add(r)
+                      if ix[r]%7==0:
+                          raise Skipped(r)
+              def scanner():
+                  s=module.Scanner(source)
+                  s.threads=threads
+                  s.add(Probe)
+                  return s
+              abort=scanner()
+              task=asyncio.create_task(abort._async_run())
+              await asyncio.wait_for(stalled.wait(),5)
+              task.cancel()
+              try:
+                  await task
+              except asyncio.CancelledError:
+                  pass
+              else:
+                  raise AssertionError('cancellation swallowed')
+              assert not invalid and 0<len(finished)<len(nodes)
+              assert (list(g.nodes),set(g.edges))==snapshot
+              gate.set()
+              started.clear()
+              finished.clear()
+              s=scanner()
+              await asyncio.wait_for(s._async_run(),5)
+              assert not invalid and finished==set(nodes) and len(started)==len(nodes)
+              assert started[-1] is nodes[-1]
+              assert s.stats=={'Updated':61,'Skipped':11},s.stats
+              assert (list(g.nodes),set(g.edges))==snapshot
+              assert {k for k,v in s.status}=={'pkg%d'%i for i in range(0,72,7)}
+              return [ix[r] for r in started]
+          async def main():
+              for threads in (1,3,8):
+                  for shuffle in (False,True):
+                      for seed in range(8):
+                          a,b=[await check(m,threads,shuffle,seed) for m in (control,candidate)]
+                          if not shuffle: assert a==b,(threads,seed,a,b)
+                      print('MATCH',threads,'workers, shuffle',shuffle,'8 paired graphs, interrupted then re-run')
+              print('RESULT 48 graphs on each scheduler with cancellation, retry, dependency order and skip counts; 24 nonshuffled order matches')
+          asyncio.run(main())
+          PY
