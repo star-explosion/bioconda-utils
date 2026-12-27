@@ -1,0 +1,138 @@
+name: Compare offline autobump CLI wall time and recipe statuses
+on:
+  push:
+    branches: ['verify/ready-cli-aaceae7']
+permissions:
+  contents: read
+jobs:
+  graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 36
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [all, bioconductor]
+    env:
+      MODE: ${{ matrix.mode }}
+      PYTHONHASHSEED: '0'
+      PYTHONDONTWRITEBYTECODE: '1' 
+    defaults:
+      run:
+        working-directory: utils
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: aaceae7a2671e4ecb8b175c33ccc635b4caf5e5a
+          path: utils
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm both versions and prepare reference
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = aaceae7a2671e4ecb8b175c33ccc635b4caf5e5a
+          test "$(git rev-parse HEAD^)" = 83dcd4ae72328c47965fc98c93d07484389ffa5e
+          git show HEAD^:bioconda_utils/autobump.py > ../oldbump.py
+      - uses: prefix-dev/setup-pixi@v0
+        with:
+          manifest-path: utils/pixi.toml
+          pixi-version: latest
+          environments: default
+      - name: Install via Pixi
+        run: pixi run install
+      - uses: actions/checkout@v7
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: 62c87ed9b09df49a6a18063e57aa37be82eeac62
+          path: recipes-repo
+          persist-credentials: false
+      - name: Load the configured graph and identify recipes blocked by cycles
+        run: |
+          test "$(git -C ../recipes-repo rev-parse HEAD)" = 62c87ed9b09df49a6a18063e57aa37be82eeac62
+          git diff --exit-code HEAD -- bioconda_utils
+          find ../recipes-repo/recipes -type f -exec chmod a-w {} +
+          cat > measure.py <<'PY'
+          import os, shutil, subprocess, sys, time, json, logging
+          from pathlib import Path
+          from statistics import median
+          from collections import Counter
+          from glob import escape
+          import networkx as nx
+          from bioconda_utils import autobump, graph
+          from bioconda_utils.config import load_config
+          from bioconda_utils.support.caching import configure_cache_root
+          from bioconda_utils.support.parallel import set_max_threads
+          
+          here=Path(__file__).resolve().parent
+          repo=here.parent/'recipes-repo'
+          cache=here.parent/'cli-cache'
+          case=os.environ['MODE']
+          pattern='*' if case=='all' else 'bioconductor-*'
+          source=Path('bioconda_utils/autobump.py')
+          def prepare():
+              assert Path(autobump.__file__).resolve()==here/source
+              print('ENV',sys.version,nx.__version__,shutil.which('bioconda-utils'))
+              for label,ref in [('before','HEAD^'),('after','HEAD')]:
+                  local=here.parent/label
+                  shutil.copytree(here/'bioconda_utils',local/'bioconda_utils',ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
+                  correct=subprocess.check_output(['git','show',ref+':'+str(source)],cwd=here)
+                  (local/source).write_bytes(correct)
+                  name=subprocess.check_output([sys.executable,'-B','-c','from bioconda_utils import autobump as ab;print(ab.__file__)'],cwd=repo,env=dict(os.environ,PYTHONPATH=str(local)),text=True).strip()
+                  assert Path(name).resolve()==local/source and Path(name).read_bytes()==correct
+                  print('CONTROL verified module',ref,name)
+              os.chdir(repo)
+              logging.disable(logging.WARNING)
+              configure_cache_root(cache)
+              set_max_threads(3)
+              t=time.perf_counter()
+              src=autobump.RecipeGraphSource(Path('recipes').resolve(),[pattern],[],False,load_config(Path('config.yml')))
+              g=src.dag
+              print('GRAPH selected',pattern,len(g),g.number_of_edges(),'cold load seconds',time.perf_counter()-t,flush=True)
+              reachable=set()
+              try:
+                  reachable.update(nx.topological_sort(g))
+              except nx.NetworkXUnfeasible:
+                  pass
+              excluded=sorted(escape(r.reldir.as_posix()) for r in g if r not in reachable)
+              valid=graph.filter_recipe_dag(g,[pattern],excluded)
+              assert len(valid)>1000 and set(valid)==reachable and nx.is_directed_acyclic_graph(valid)
+              names=sorted(r.reldir.as_posix() for r in valid)
+              print('GRAPH eligible',case,len(names),valid.number_of_edges(),'excluded cycle-blocked',len(excluded))
+              (here/'selection.json').write_text(json.dumps([excluded,names]))
+              assert list(cache.rglob('*.json'))
+          
+          def run():
+              excluded,names=json.loads((here/'selection.json').read_text())
+              cmd=['bioconda-utils','autobump',str(repo/'recipes'),'--cache',str(cache),'--threads','3','--dry-run','--exclude-channels','none','--no-check-pinnings','--no-check-version-update']
+              if pattern!='*':cmd+=['--packages',pattern]
+              for name in excluded:cmd+=['--exclude',name]
+              reference=None
+              times={'before':[],'after':[]}
+              for i in range(5):
+                  for tag in (list(times) if i%2==0 else list(times)[::-1]):
+                      env=dict(os.environ,PYTHONPATH=str(here.parent/tag),PYTHONDONTWRITEBYTECODE='1')
+                      status=here/f'{tag}-{i}.tsv'
+                      start=time.perf_counter()
+                      result=subprocess.run(cmd+['--recipe-status',str(status)],cwd=repo,env=env,capture_output=True,timeout=225)
+                      secs=time.perf_counter()-start
+                      print('SAMPLE',case,tag,i,secs,result.returncode,flush=True)
+                      if result.returncode:
+                          print((result.stdout+result.stderr)[-1800:].decode('utf-8','replace'))
+                      assert result.returncode==0
+                      rows=sorted(tuple(row.split('\t')) for row in status.read_text().splitlines())
+                      print('CONTROL',case,tag,i,len(rows),dict(Counter(r[1] for r in rows)),flush=True)
+                      assert [r[0] for r in rows]==names
+                      if reference is None:reference=rows
+                      assert rows==reference
+                      subprocess.run(['git','diff','--exit-code','--quiet','HEAD','--','recipes'],check=True,cwd=repo)
+                      if i:times[tag].append(secs)
+              a,z=map(median,times.values())
+              print('RESULT',case,'CLI elapsed s',a,z,'speedup',a/z,'time saved %',100*(1-z/a),'wins',sum(x>y for x,y in zip(*times.values())))
+          if __name__=='__main__':
+              if sys.argv[1]=='prepare':prepare()
+              else:run()
+          PY
+          pixi run python -u measure.py prepare
+      - name: Time the installed CLI including startup, graph loading and scanning
+        run: |
+          pixi run python -u measure.py run
+          test -z "$(git -C ../recipes-repo status --porcelain -- recipes)"
