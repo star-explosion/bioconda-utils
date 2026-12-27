@@ -145,7 +145,13 @@ def filter_recipe_dag(
             and not any(fnmatch(recipe.reldir, p) for p in exclude)
         ):
             nodes.add(recipe)
-            nodes |= nx.ancestors(dag, recipe)
+            # Expand each dependency only once, even when recipes share it.
+            pending = [recipe]
+            while pending:
+                for dep in dag.predecessors(pending.pop()):
+                    if dep not in nodes:
+                        nodes.add(dep)
+                        pending.append(dep)
     return nx.subgraph(dag, nodes)
 
 
