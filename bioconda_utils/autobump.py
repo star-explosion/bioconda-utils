@@ -196,23 +196,27 @@ class RecipeGraphSource(RecipeSource):
     async def queue_items(
         self, send_q: asyncio.Queue[Recipe], return_q: asyncio.Queue[Recipe]
     ) -> None:
-        # Build a copy of the graph we can meddle with
-        dag = self.dag.__class__()
-        dag.add_nodes_from(self.dag)
-        dag.add_edges_from(self.dag.edges())
-        # Keep set of recipes "in flight"
-        sent: set[Recipe] = set()
-        while dag:
-            remaining_recipes = list(dag.nodes())
+        remaining = {recipe: self.dag.in_degree(recipe) for recipe in self.dag}
+        ready = [recipe for recipe, count in remaining.items() if count == 0]
+        # Successor order can differ from the original recipe order.
+        order = {recipe: i for i, recipe in enumerate(remaining)}
+
+        while remaining:
             if self.shuffle:
-                random.shuffle(remaining_recipes)
-            for recipe in remaining_recipes:
-                if recipe not in sent and dag.in_degree(recipe) == 0:
-                    await send_q.put(recipe)
-                    sent.add(recipe)
+                random.shuffle(ready)
+            else:
+                ready.sort(key=order.__getitem__)
+            for recipe in ready:
+                await send_q.put(recipe)
+
             item = await return_q.get()
-            dag.remove_node(item)
-            sent.remove(item)
+            del remaining[item]
+            ready = []
+            # Only direct dependents can become ready after this completion.
+            for dependent in self.dag.successors(item):
+                remaining[dependent] -= 1
+                if remaining[dependent] == 0:
+                    ready.append(dependent)
             return_q.task_done()
 
     def get_item_count(self) -> int:
