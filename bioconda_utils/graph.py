@@ -137,6 +137,9 @@ def filter_recipe_dag(
     dag: nx.DiGraph, include: Sequence[str], exclude: Sequence[str]
 ) -> nx.DiGraph:
     """Reduces **dag** to packages in **include** and their requirements"""
+    if not exclude and "*" in include:
+        return nx.subgraph(dag, dag)
+
     nodes = set()
     for recipe in dag:
         if (
