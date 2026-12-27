@@ -1,0 +1,275 @@
+name: Compare dependency scheduling with the recipe graph
+on:
+  push:
+    branches: ['verify/ready-recipes-aaceae7']
+permissions:
+  contents: read
+jobs:
+  graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    defaults:
+      run:
+        working-directory: utils
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: aaceae7a2671e4ecb8b175c33ccc635b4caf5e5a
+          path: utils
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm both versions and prepare reference
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = aaceae7a2671e4ecb8b175c33ccc635b4caf5e5a
+          test "$(git rev-parse HEAD^)" = 83dcd4ae72328c47965fc98c93d07484389ffa5e
+          git show HEAD^:bioconda_utils/autobump.py > ../oldbump.py
+      - uses: prefix-dev/setup-pixi@v0
+        with:
+          manifest-path: utils/pixi.toml
+          pixi-version: latest
+          environments: default
+      - name: Use project tooling to check formatting and types
+        id: checks
+        continue-on-error: true
+        run: |
+          pixi run just format
+          git diff --exit-code -- bioconda_utils/autobump.py test/test_recipe_graph_source.py
+          pixi run just check
+      - name: Check graph and autobump tests
+        id: tests
+        continue-on-error: true
+        run: |
+          pixi run install
+          pixi run python -m pytest -q test/test_recipe_graph_source.py test/test_graphcache.py test/test_autobump.py test/test_aiopipe.py
+      - uses: actions/checkout@v7
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: 62c87ed9b09df49a6a18063e57aa37be82eeac62
+          path: recipes-repo
+          persist-credentials: false
+      - name: Compare in-flight recipes, dependency checks and dispatch order
+        env:
+          PYTHONHASHSEED: '0'
+        run: |
+          git diff --exit-code -- bioconda_utils/autobump.py
+          cp ../oldbump.py bioconda_utils/before_autobump.py
+          pixi run python -u - <<'PY'
+          import os,sys,random,asyncio,logging,time
+          from pathlib import Path
+          from statistics import median
+          import networkx as nx
+          from bioconda_utils import autobump as new
+          from bioconda_utils import before_autobump as old
+          from bioconda_utils.config import load_config
+          from bioconda_utils.recipe import Recipe
+          from bioconda_utils import graph
+          logging.disable(logging.WARNING)
+          assert Path(new.__file__).resolve()==Path('bioconda_utils/autobump.py').resolve()
+          assert Path(old.__file__).resolve()==Path('bioconda_utils/before_autobump.py').resolve()
+          print('ENV',sys.version,nx.__version__)
+          class Stalled(Exception): pass
+          
+          class Replies(asyncio.Queue):
+              def __init__(self,reverse=False):
+                  super().__init__()
+                  self.reverse=reverse
+                  self.order=[]
+                  self.sent=[]
+                  self.batches=[]
+              async def put(self,recipe):
+                  self.sent.append(recipe)
+                  await super().put(recipe)
+              async def get(self):
+                  self.batches.append(len(self.sent))
+                  if self.empty():
+                      raise Stalled
+                  if self.reverse:
+                      self._queue.rotate(1)
+                  item=await super().get()
+                  self.order.append(item)
+                  return item
+          
+          async def measure(cls,source,shuffle,reverse=False):
+              source.shuffle=shuffle
+              random.seed(111)
+              q=Replies(reverse)
+              t=time.perf_counter()
+              try:
+                  await cls.RecipeGraphSource.queue_items(source,q,q)
+              except Stalled:
+                  pass
+              elapsed=time.perf_counter()-t
+              assert q.empty() and not q._unfinished_tasks
+              return elapsed,q
+          
+          def check(g,q,eligible):
+              done=set()
+              sent=set()
+              prev=0
+              for b,r in zip(q.batches,q.order):
+                  for node in q.sent[prev:b]:
+                      assert node not in sent and all(p in done for p in g.predecessors(node))
+                      sent.add(node)
+                  assert r in sent and r not in done
+                  done.add(r)
+                  prev=b
+              assert done==sent==eligible
+          
+          def reachable(g):
+              nodes=set()
+              try:
+                  nodes.update(nx.topological_sort(g))
+              except nx.NetworkXUnfeasible:
+                  pass
+              return nodes
+          from types import SimpleNamespace
+          async def synthetic():
+              rng=random.Random(673)
+              recipes=[Recipe(Path('recipes')/('node'+str(i)),Path('recipes')) for i in range(100)]
+              total=0
+              for rep in range(128):
+                  n=rng.randrange(0,90)
+                  nodes=rng.sample(recipes,n)
+                  dag=nx.DiGraph()
+                  dag.add_nodes_from(nodes)
+                  rng.shuffle(nodes)
+                  for _ in range(n*3):
+                      if n<2: break
+                      i,j=sorted(rng.sample(range(n),2))
+                      dag.add_edge(nodes[i],nodes[j])
+                  if n and rep%6==0:
+                      dag.add_edge(nodes[-1],nodes[0])
+                  if n and rep%10==0:
+                      dag.add_edge(nodes[-1],nodes[-1])
+                  g=graph.filter_recipe_dag(dag,['*'] if rep%2 else ['node1*'],[])
+                  eligible=reachable(g)
+                  source=SimpleNamespace(dag=g)
+                  for shuffle in (False,True):
+                      for rev in (False,True):
+                          a,q=await measure(old,source,shuffle,rev)
+                          z,v=await measure(new,source,shuffle,rev)
+                          check(g,q,eligible)
+                          check(g,v,eligible)
+                          if not shuffle:
+                              assert q.order==v.order and q.sent==v.sent and q.batches==v.batches
+                          total+=1
+              print('CONTROL',total,'matched eligible tasks, valid dependencies, FIFO and LIFO completions, same unshuffled batches, cycles unchanged')
+          asyncio.run(synthetic())
+          PY
+      - name: Measure on the graph loaded by the autobump recipe source
+        env:
+          PYTHONHASHSEED: '0'
+        run: |
+          test "$(git -C ../recipes-repo rev-parse HEAD)" = 62c87ed9b09df49a6a18063e57aa37be82eeac62
+          cat > measure.py <<'PY'
+          import os,sys,random,asyncio,logging,time
+          from pathlib import Path
+          from statistics import median
+          import networkx as nx
+          from bioconda_utils import autobump as new
+          from bioconda_utils import before_autobump as old
+          from bioconda_utils.config import load_config
+          from bioconda_utils.recipe import Recipe
+          from bioconda_utils import graph
+          logging.disable(logging.WARNING)
+          assert Path(new.__file__).resolve()==Path('bioconda_utils/autobump.py').resolve()
+          assert Path(old.__file__).resolve()==Path('bioconda_utils/before_autobump.py').resolve()
+          print('ENV',sys.version,nx.__version__)
+          class Stalled(Exception): pass
+          
+          class Replies(asyncio.Queue):
+              def __init__(self,reverse=False):
+                  super().__init__()
+                  self.reverse=reverse
+                  self.order=[]
+                  self.sent=[]
+                  self.batches=[]
+              async def put(self,recipe):
+                  self.sent.append(recipe)
+                  await super().put(recipe)
+              async def get(self):
+                  self.batches.append(len(self.sent))
+                  if self.empty():
+                      raise Stalled
+                  if self.reverse:
+                      self._queue.rotate(1)
+                  item=await super().get()
+                  self.order.append(item)
+                  return item
+          
+          async def measure(cls,source,shuffle,reverse=False):
+              source.shuffle=shuffle
+              random.seed(111)
+              q=Replies(reverse)
+              t=time.perf_counter()
+              try:
+                  await cls.RecipeGraphSource.queue_items(source,q,q)
+              except Stalled:
+                  pass
+              elapsed=time.perf_counter()-t
+              assert q.empty() and not q._unfinished_tasks
+              return elapsed,q
+          
+          def check(g,q,eligible):
+              done=set()
+              sent=set()
+              prev=0
+              for b,r in zip(q.batches,q.order):
+                  for node in q.sent[prev:b]:
+                      assert node not in sent and all(p in done for p in g.predecessors(node))
+                      sent.add(node)
+                  assert r in sent and r not in done
+                  done.add(r)
+                  prev=b
+              assert done==sent==eligible
+          
+          def reachable(g):
+              nodes=set()
+              try:
+                  nodes.update(nx.topological_sort(g))
+              except nx.NetworkXUnfeasible:
+                  pass
+              return nodes
+          from bioconda_utils.support.parallel import set_max_threads
+          def main():
+              set_max_threads(3)
+              os.chdir('../recipes-repo')
+              root=Path('recipes').resolve()
+              cfg=load_config(Path('config.yml'))
+              t=time.perf_counter()
+              source=new.RecipeGraphSource(root,['*'],[],False,cfg)
+              duration=time.perf_counter()-t
+              g=source.dag
+              eligible=reachable(g)
+              print('GRAPH full source',len(g),g.number_of_edges(),'eligible',len(eligible),'cold source seconds',duration,flush=True)
+              assert len(eligible)>8000
+              if len(g)!=len(eligible):
+                  print('CONTROL blocked by cycles',len(g)-len(eligible))
+              before=(list(g),list(g.edges))
+              async def bench():
+                  for shuffle in [False,True]:
+                      times={old:[],new:[]}
+                      ref=None
+                      for i in range(5):
+                          for version in ((old,new) if i%2==0 else (new,old)):
+                              elapsed,q=await measure(version,source,shuffle)
+                              check(g,q,eligible)
+                              if not shuffle:
+                                  if ref is None: ref=(q.order,q.sent,q.batches)
+                                  else: assert (q.order,q.sent,q.batches)==ref
+                              assert before==(list(g),list(g.edges))
+                              print('SAMPLE',shuffle,i,version.__name__,elapsed,len(q.sent),flush=True)
+                              if i:times[version].append(elapsed)
+                      a,b=map(median,times.values())
+                      print('RESULT full',shuffle,'median sec',a,b,'ratio',a/b,flush=True)
+              asyncio.run(bench())
+          if __name__=='__main__':
+              main()
+          PY
+          pixi run python -u measure.py
+      - name: Require tests and checks
+        if: always()
+        run: |
+          test "${{ steps.checks.outcome }}" = success
+          test "${{ steps.tests.outcome }}" = success
