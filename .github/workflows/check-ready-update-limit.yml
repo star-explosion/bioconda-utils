@@ -1,0 +1,146 @@
+name: Compare autobump update limits with simulated changes on real dependencies
+on:
+  push:
+    branches: ['verify/ready-update-limit-34bb4fc']
+permissions:
+  contents: read
+jobs:
+  graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      PYTHONHASHSEED: '0'
+      PYTHONDONTWRITEBYTECODE: '1' 
+    defaults:
+      run:
+        working-directory: utils
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          path: utils
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm both versions and prepare reference
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          test "$(git rev-parse HEAD^)" = 83dcd4ae72328c47965fc98c93d07484389ffa5e
+          git show HEAD^:bioconda_utils/autobump.py > ../oldbump.py
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          manifest-path: utils/pixi.toml
+          pixi-version: latest
+          environments: default
+      - name: Install via Pixi
+        run: pixi run install
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: ca5c6d0f7e4793d9913a4a0af15a465e0df09d4a
+          path: recipes-repo
+          persist-credentials: false
+      - name: Check the real MaxUpdates filter and dispatch order on the Bioconductor dependency graph
+        run: |
+          test "$(git -C ../recipes-repo rev-parse HEAD)" = ca5c6d0f7e4793d9913a4a0af15a465e0df09d4a
+          git diff --exit-code HEAD -- bioconda_utils
+          find ../recipes-repo/recipes -type f -exec chmod a-w {} +
+          cp ../oldbump.py bioconda_utils/before_autobump.py
+          cat > verify_ready.py <<'PY'
+          import asyncio, graphlib, logging, os, random, sys, time
+          from pathlib import Path
+          from collections import defaultdict
+          import networkx as nx
+          from bioconda_utils import autobump as new, before_autobump as old
+          from bioconda_utils.config import load_config
+          from bioconda_utils.support.caching import configure_cache_root
+          from bioconda_utils.support.parallel import set_max_threads
+          root=Path(__file__).resolve().parent
+          assert Path(new.__file__).resolve()==root/'bioconda_utils/autobump.py'
+          assert Path(old.__file__).resolve()==root/'bioconda_utils/before_autobump.py'
+          print('ENV',sys.version,nx.__version__)
+          from bioconda_utils.aiopipe import EndProcessing
+          from bioconda_utils.recipe import Recipe
+
+          async def run(mod,graph,eligible,threads,seed,shuffle,cap):
+              source=object.__new__(mod.RecipeGraphSource)
+              source.dag=graph
+              source.shuffle=shuffle
+              random.seed(seed)
+              seen=set()
+              order=[]
+              updates=[]
+              invalid=[]
+              class InMemoryChange(mod.Filter):
+                  async def apply(self,item):
+                      if item in seen or any(p not in seen for p in graph.predecessors(item)):
+                          invalid.append(item)
+                      await asyncio.sleep(0)
+                      seen.add(item)
+                      order.append(item)
+                      if item in eligible:
+                          item.meta_yaml.append('# offline update')
+                          updates.append(item)
+              scanner=mod.Scanner(source)
+              scanner.threads=threads
+              scanner.add(InMemoryChange)
+              if cap:
+                  scanner.add(mod.MaxUpdates,cap)
+              stopped=False
+              try:
+                  await asyncio.wait_for(scanner._async_run(),timeout=100)
+              except* EndProcessing:
+                  stopped=True
+              assert stopped==bool(cap) and not invalid
+              assert len(order)==len(seen) and len(updates)==len(set(updates))
+              assert set(updates)==(seen & eligible)
+              if cap:
+                  assert scanner.filters[-1].count==len(updates) and len(updates)>=cap
+                  if threads==1:assert len(updates)==cap
+              else:
+                  assert seen==set(graph) and set(updates)==eligible
+              for item in updates:
+                  assert item.is_modified()
+                  item.meta_yaml.pop()
+                  assert not item.is_modified()
+              return order,updates
+
+          async def compare(g):
+              # Retain the real edges and iteration order; only simulate the change flags.
+              blank={r:Recipe(Path.cwd()/('offline-%d'%i),Path.cwd()) for i,r in enumerate(g)}
+              graph=nx.DiGraph()
+              graph.add_nodes_from(blank.values())
+              graph.add_edges_from((blank[a],blank[b]) for a,b in g.edges)
+              assert nx.is_directed_acyclic_graph(graph)
+              snapshot=(tuple(graph),set(graph.edges))
+              eligible={r for i,r in enumerate(graph) if i%5==0 and graph.in_degree(r)>0}
+              assert len(eligible)>50 and not any(r.is_modified() for r in graph)
+              print('INPUT',len(eligible),'synthetic updates on non-root recipes')
+              for threads in (1,3):
+                  for shuf in (False,True):
+                      for limit in (10,50,0):
+                          seeds=(143,519,910) if limit and shuf else (143,)
+                          for seed in seeds:
+                              a,u=await run(old,graph,eligible,threads,seed,shuf,limit)
+                              b,v=await run(new,graph,eligible,threads,seed,shuf,limit)
+                              assert (tuple(graph),set(graph.edges))==snapshot
+                              if not shuf:assert a==b and u==v
+                              if not limit:assert set(a)==set(b) and set(u)==set(v)
+                              print('RESULT workers',threads,'shuffle',shuf,'limit',limit,'seed',seed,'processed',len(a),len(b),'updated',len(u),len(v),'shared',len(set(u)&set(v)),'same order',u==v,flush=True)
+              print('MATCH all dependency constraints, no duplicate updates, unchanged graph and identical unshuffled order')
+
+          def main():
+              os.chdir(root.parent/'recipes-repo')
+              logging.disable(logging.WARNING)
+              configure_cache_root(root.parent/'state')
+              set_max_threads(3)
+              source=new.RecipeGraphSource(Path('recipes').resolve(),['bioconductor-*'],[],False,load_config(Path('config.yml')))
+              g=source.dag
+              print('INPUT bioconductor-*',len(g),g.number_of_edges(),flush=True)
+              assert len(g)==3941
+              asyncio.run(compare(g))
+          if __name__=='__main__':main()
+          PY
+          pixi run python -u verify_ready.py
+          git diff --exit-code HEAD -- bioconda_utils/autobump.py test/test_recipe_graph_source.py
+          git -C ../recipes-repo diff --exit-code
