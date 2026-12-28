@@ -1,0 +1,159 @@
+name: Check every autobump release against graphlib completion traces
+on:
+  push:
+    branches: ['verify/ready-graphlib-ca5c6d0f']
+permissions:
+  contents: read
+jobs:
+  graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      PYTHONHASHSEED: '0'
+      PYTHONDONTWRITEBYTECODE: '1' 
+    defaults:
+      run:
+        working-directory: utils
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          path: utils
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm both versions and prepare reference
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          test "$(git rev-parse HEAD^)" = 83dcd4ae72328c47965fc98c93d07484389ffa5e
+          git show HEAD^:bioconda_utils/autobump.py > ../oldbump.py
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          manifest-path: utils/pixi.toml
+          pixi-version: latest
+          environments: default
+      - name: Install via Pixi
+        run: pixi run install
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: ca5c6d0f7e4793d9913a4a0af15a465e0df09d4a
+          path: recipes-repo
+          persist-credentials: false
+      - name: Validate graph eligibility, order, cycles, and exactly-once release
+        run: |
+          test "$(git -C ../recipes-repo rev-parse HEAD)" = ca5c6d0f7e4793d9913a4a0af15a465e0df09d4a
+          git diff --exit-code HEAD -- bioconda_utils
+          find ../recipes-repo/recipes -type f -exec chmod a-w {} +
+          cp ../oldbump.py bioconda_utils/before_autobump.py
+          cat > verify_ready.py <<'PY'
+          import asyncio, graphlib, logging, os, random, sys, time
+          from pathlib import Path
+          from collections import defaultdict
+          import networkx as nx
+          from bioconda_utils import autobump as new, before_autobump as old
+          from bioconda_utils.config import load_config
+          from bioconda_utils.support.caching import configure_cache_root
+          from bioconda_utils.support.parallel import set_max_threads
+          root=Path(__file__).resolve().parent
+          assert Path(new.__file__).resolve()==root/'bioconda_utils/autobump.py'
+          assert Path(old.__file__).resolve()==root/'bioconda_utils/before_autobump.py'
+          print('ENV',sys.version,nx.__version__)
+          class Blocked(Exception): pass
+
+          def plan(graph,seed):
+              # Build one completion trace independently of either implementation.
+              ref=graphlib.TopologicalSorter({k:tuple(graph.predecessors(k)) for k in graph})
+              try: ref.prepare()
+              except graphlib.CycleError: pass
+              rng=random.Random(seed)
+              active=list(ref.get_ready())
+              trace=[]
+              while active:
+                  at=rng.randrange(len(active))
+                  active[at],active[-1]=active[-1],active[at]
+                  k=active.pop()
+                  trace.append(k)
+                  ref.done(k)
+                  active.extend(ref.get_ready())
+              rank={k:i for i,k in enumerate(trace,1)}
+              batches=defaultdict(list)
+              for k in graph:
+                  if k in rank:
+                      ready_at=max((rank[p] for p in graph.predecessors(k)),default=0)
+                      assert ready_at<rank[k]
+                      batches[ready_at].append(k)
+              # A cycle or downstream dependency accounts for every omitted recipe.
+              cyclic=set()
+              for group in nx.strongly_connected_components(graph):
+                  if len(group)>1 or any(graph.has_edge(x,x) for x in group):
+                      cyclic.update(group)
+              blocked=cyclic.copy()
+              for k in cyclic: blocked.update(nx.descendants(graph,k))
+              assert blocked==set(graph)-set(trace)
+              print('INPUT seed',seed,'eligible',len(trace),'cyclic',len(cyclic),'downstream',len(blocked-cyclic),'initial',len(batches[0]),'largest later batch',max(len(b)for i,b in batches.items()if i))
+              return trace,batches
+
+          class Playback:
+              def __init__(self,trace):
+                  self.trace=trace
+                  self.i=0
+                  self.issued=defaultdict(list)
+                  self.ack=0
+              async def put(self,item):
+                  self.issued[self.i].append(item)
+              async def get(self):
+                  if self.i==len(self.trace):raise Blocked
+                  x=self.trace[self.i]
+                  self.i+=1
+                  return x
+              def task_done(self):
+                  self.ack+=1
+
+          async def verify(source,label,seed,shuffle):
+              g=source.dag
+              before=list(g),list(g.edges)
+              trace,batches=plan(g,seed)
+              source.shuffle=shuffle
+              original=None
+              for module in (old,new):
+                  q=Playback(trace)
+                  random.seed(seed)
+                  stalled=False
+                  start=time.perf_counter()
+                  try:await module.RecipeGraphSource.queue_items(source,q,q)
+                  except Blocked:stalled=True
+                  elapsed=time.perf_counter()-start
+                  assert stalled==(len(trace)!=len(g))
+                  assert q.i==q.ack==len(trace)
+                  assert before==(list(g),list(g.edges))
+                  assert set(q.issued)==set(batches)
+                  for k,group in batches.items():
+                      sent=q.issued[k]
+                      assert len(sent)==len(group) and set(sent)==set(group)
+                      if not shuffle:assert sent==group
+                  if module==old:original=q.issued
+                  else:
+                      changes=sum(q.issued[k]!=original[k] for k in original)
+                      if not shuffle:assert changes==0
+                      print('MATCH',label,'shuffle',shuffle,'releases',len(trace),'batches',len(batches),'different within-batch orders',changes,'stalled',stalled)
+                  print('CONTROL',label,module.__name__,shuffle,'replay seconds only',round(elapsed,3),flush=True)
+
+          def main():
+              os.chdir(root.parent/'recipes-repo')
+              logging.disable(logging.WARNING)
+              configure_cache_root(root.parent/'state')
+              set_max_threads(3)
+              for pattern in ('*','bioconductor-*'):
+                  source=new.RecipeGraphSource(Path('recipes').resolve(),[pattern],[],False,load_config(Path('config.yml')))
+                  g=source.dag
+                  print('INPUT graph',pattern,len(g),g.number_of_edges(),flush=True)
+                  assert len(g)>(10000 if pattern=='*' else 3000)
+                  for seed,shuffle in ((143,False),(519,True)):
+                      asyncio.run(verify(source,pattern,seed,shuffle))
+              print('RESULT all batches and acknowledgements checked, including terminal stalls')
+          if __name__=='__main__':main()
+          PY
+          pixi run python -u verify_ready.py
+          git diff --exit-code HEAD -- bioconda_utils/autobump.py test/test_recipe_graph_source.py
+          git -C ../recipes-repo diff --exit-code
