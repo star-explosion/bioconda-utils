@@ -1,0 +1,191 @@
+name: Check exact schedule probabilities and update limits on small DAGs
+on:
+  push:
+    branches: ['verify/ready-distribution-34bb4fc']
+permissions:
+  contents: read
+jobs:
+  graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      PYTHONHASHSEED: '0'
+      PYTHONDONTWRITEBYTECODE: '1' 
+    defaults:
+      run:
+        working-directory: utils
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          path: utils
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm both versions and prepare reference
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          test "$(git rev-parse HEAD^)" = 83dcd4ae72328c47965fc98c93d07484389ffa5e
+          git show HEAD^:bioconda_utils/autobump.py > ../oldbump.py
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          manifest-path: utils/pixi.toml
+          pixi-version: latest
+          environments: default
+      - name: Install via Pixi
+        run: pixi run install
+      - name: Enumerate shuffle probabilities for all labelled four-node DAGs and three larger examples
+        run: |
+          set -eu
+          git diff --check HEAD^ HEAD
+          cp ../oldbump.py bioconda_utils/before_autobump.py
+          pixi run python -u - <<'PY'
+          import asyncio, contextlib, itertools, logging, sys
+          from collections import Counter, deque
+          from fractions import Fraction
+          from functools import lru_cache
+          from math import factorial
+          from pathlib import Path
+          from unittest.mock import patch
+          import networkx as nx
+          from bioconda_utils import autobump as new, before_autobump as old
+          from bioconda_utils.recipe import Recipe
+          from bioconda_utils.support.parallel import set_max_threads
+          logging.disable(logging.WARNING)
+          set_max_threads(1)
+          root=Path.cwd()
+          assert Path(new.__file__).resolve()==root/'bioconda_utils/autobump.py'
+          assert Path(old.__file__).resolve()==root/'bioconda_utils/before_autobump.py'
+          print('ENV',sys.version,nx.__version__)
+          @lru_cache(None)
+          def permutations(n):
+              return tuple(itertools.permutations(range(n)))
+
+          # Select one permutation per shuffle call. The list sizes depend on earlier outcomes.
+          class Branch(Exception): pass
+          class Choices:
+              def shuffle(self,items):
+                  if len(items)<2:return
+                  if not self.todo:raise Branch(len(items))
+                  order=self.todo.popleft()
+                  assert len(order)==len(items)
+                  items[:]=[items[i] for i in order]
+
+          class Completion:
+              def __init__(self,g,last):
+                  self.g=g
+                  self.last=last
+                  self.q=deque()
+                  self.done=set()
+                  self.batch=[]
+                  self.trace=[]
+                  self.returns=0
+              async def put(self,v):
+                  assert v not in self.q and v not in self.done
+                  assert all(p in self.done for p in self.g.predecessors(v))
+                  self.batch.append(v)
+                  self.q.append(v)
+              async def get(self):
+                  assert self.q
+                  v=self.q.pop() if self.last else self.q.popleft()
+                  self.trace.append((tuple(self.batch),v))
+                  self.batch.clear()
+                  self.done.add(v)
+                  return v
+              def task_done(self):
+                  self.returns+=1
+
+          async def outcomes(lib,source,choices,last):
+              pending=[((),Fraction(1))]
+              mass=Counter()
+              leaves=0
+              while pending:
+                  selected,prob=pending.pop()
+                  choices.todo=deque(selected)
+                  q=Completion(source.dag,last)
+                  try:
+                      await source.queue_items(q,q)
+                  except Branch as b:
+                      n=b.args[0]
+                      unit=prob/factorial(n)
+                      pending.extend((selected+(order,),unit) for order in permutations(n))
+                  else:
+                      assert not choices.todo and not q.q and q.returns==len(source.dag)==len(q.done)
+                      mass[tuple(q.trace)]+=prob
+                      leaves+=1
+              assert sum(mass.values())==1
+              return mass,leaves
+
+          # Replay the actual MaxUpdates filter for each distinct FIFO order, using offline changes.
+          async def limit_law(lib,scanner,dist,items,mask,cap):
+              law=Counter()
+              for trace,prob in dist.items():
+                  limiter=lib.MaxUpdates(scanner,cap)
+                  updates=[]
+                  for batch,v in trace:
+                      item=items[v]
+                      changed=mask&(1<<v)
+                      if changed:
+                          item.meta_yaml.append('# simulated update')
+                          updates.append(v)
+                      try:
+                          await limiter.apply(item)
+                      except lib.EndProcessing:
+                          assert len(updates)==cap
+                          break
+                      finally:
+                          if changed:item.meta_yaml.pop()
+                  assert len(updates)==limiter.count==min(mask.bit_count(),cap)
+                  law[tuple(updates)]+=prob
+              return law
+
+          async def check(n,graphs):
+              items=[Recipe(root/('example-'+str(i)),root) for i in range(n)]
+              sources=[object.__new__(lib.RecipeGraphSource) for lib in [old,new]]
+              scanners=[lib.Scanner(source)for lib,source in zip([old,new],sources)]
+              choices=Choices()
+              totals=Counter()
+              with patch.object(old,'random',choices),patch.object(new,'random',choices):
+                  for graph in graphs:
+                      nodes,edges=tuple(graph),set(graph.edges)
+                      for source in sources:
+                          source.dag=graph
+                          source.shuffle=True
+                      for last in [False,True]:
+                          left,a=await outcomes(old,sources[0],choices,last)
+                          right,b=await outcomes(new,sources[1],choices,last)
+                          assert left==right,(edges,last,left,right)
+                          totals['old']+=a
+                          totals['new']+=b
+                          totals['traces']+=len(left)
+                          if not last:
+                              for mask in range(1,1<<n):
+                                  for cap in [1,2]:
+                                      p=await limit_law(old,scanners[0],left,items,mask,cap)
+                                      q=await limit_law(new,scanners[1],right,items,mask,cap)
+                                      assert p==q and sum(p.values())==1
+                                      totals['limits']+=1
+                      assert nodes==tuple(graph)and edges==set(graph.edges)
+                      totals['graphs']+=1
+              print('MATCH',n,dict(totals))
+              assert totals['graphs']==(543 if n==4 else 3)
+          def dags():
+              edges=list(itertools.permutations(range(4),2))
+              for mask in range(1<<len(edges)):
+                  g=nx.DiGraph()
+                  g.add_nodes_from(range(4))
+                  g.add_edges_from(e for i,e in enumerate(edges) if mask&(1<<i))
+                  if nx.is_directed_acyclic_graph(g):yield g
+          def examples():
+              for edges in [[(1,4),(1,3),(1,2),(0,4)],[(0,1),(0,2),(1,3),(2,3),(3,4)],[(2,0),(2,3),(1,4)]]:
+                  g=nx.DiGraph()
+                  g.add_nodes_from(range(5))
+                  g.add_edges_from(edges)
+                  yield g
+          async def main():
+              await check(4,dags())
+              await check(5,examples())
+              print('MATCH exact FIFO and LIFO batch probabilities and FIFO update prefixes for all masks and caps 1 and 2')
+          asyncio.run(main())
+          PY
+          git diff --exit-code HEAD -- bioconda_utils/autobump.py test/test_recipe_graph_source.py
