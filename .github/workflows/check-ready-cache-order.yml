@@ -1,7 +1,7 @@
-name: Check autobump dependency deferrals after skips, errors and a transient retry
+name: Replay numeric release transitions on the historical Bioconductor dependency graph
 on:
   push:
-    branches: ['verify/ready-pending-retry-34bb4fc']
+    branches: ['verify/ready-release-replay-34bb4fc']
 permissions:
   contents: read
 jobs:
@@ -37,12 +37,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: bioconda/bioconda-recipes
-          ref: ca5c6d0f7e4793d9913a4a0af15a465e0df09d4a
+          ref: 7565147049dddd51776dc7350bb187cb9ee32076
           path: recipes-repo
           persist-credentials: false
-      - name: Check real pending dependency filters and simulated outcomes on the Bioconductor graph
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: c57b6d9c34e799e8c8f85eabdf117952e9af9710
+          path: later
+          persist-credentials: false
+          sparse-checkout: |
+            recipes/bioconductor-*/meta.yaml
+          sparse-checkout-cone-mode: false
+      - name: Compare offline release selection, deferrals, build numbers and text
         run: |
-          test "$(git -C ../recipes-repo rev-parse HEAD)" = ca5c6d0f7e4793d9913a4a0af15a465e0df09d4a
+          test "$(git -C ../recipes-repo rev-parse HEAD)" = 7565147049dddd51776dc7350bb187cb9ee32076
+          test "$(git -C ../later rev-parse HEAD)" = c57b6d9c34e799e8c8f85eabdf117952e9af9710
+          git -C ../later log -1 --format=%H
+          git -C ../recipes-repo log -1 --format=%H
           git diff --exit-code HEAD -- bioconda_utils
           find ../recipes-repo/recipes -type f -exec chmod a-w {} +
           cp ../oldbump.py bioconda_utils/before_autobump.py
@@ -66,141 +78,143 @@ jobs:
           from unittest.mock import patch
           from bioconda_utils import aiopipe
           
-          def key(x):return x.reldir.as_posix()
-          def disabled(x):
-              return x.get("extra",{}).get("autobump",{}).get("enable") is False
-          def design(g):
-              roots=sorted((x for x in g if not g.in_degree(x) and 0<g.out_degree(x)<=6 and not disabled(x)),key=key)
-              assert len(roots)>5
-              roles={key(x):label for x,label in zip(roots,("retry","skip","error","dirty_error","update"))}
-              for i,x in enumerate(sorted(g,key=key)):
-                  if not g.in_degree(x):continue
-                  if i%41==1:roles[key(x)]="update"
-                  elif i%41==2:roles[key(x)]="error"
-                  elif i%41==3:roles[key(x)]="skip"
-              return roles
-          def plan(g,roles):
-              # Propagate the modified ancestors along each edge independently of the scanner.
-              pending={}
-              status={}
-              changed=set()
-              for x in nx.topological_sort(g):
-                  deps=set()
-                  for parent in g.predecessors(x):
-                      deps.update(pending[parent])
-                      if parent in changed:deps.add(parent)
-                  pending[x]=deps
-                  role=roles.get(key(x))
-                  if disabled(x):status[x]='IsDisabled'
-                  elif deps:status[x]='DependencyPending'
-                  elif role=='skip':status[x]='OfflineSkip'
-                  elif role in ('dirty_error','error'):
-                      status[x]='error'
-                      if role=='dirty_error':changed.add(x)
-                  else:
-                      status[x]='Updated'
-                      if role in ('retry','update'):changed.add(x)
-              return pending,status,changed
-          
-          async def trial(module,g,roles,threads,shuffle):
-              expected,status,changed=plan(g,roles)
-              assert not any(x.is_modified() for x in g)
-              original=(tuple(g),set(g.edges))
-              source=object.__new__(module.RecipeGraphSource)
-              source.dag=g
-              source.shuffle=shuffle
-              starts=[]
-              ended=set()
-              failed=set()
-              touched=set()
-              errors=[]
-              attempts=[]
-              class OfflineSkip(module.EndProcessingItem):
-                  template="skip in offline check"
-              async def fetch(session,url,mode):
-                  attempts.append((url,mode))
-                  if len(attempts)==1:raise TimeoutError('offline transient failure')
-                  return 'ok'
-              class TraceScanner(module.Scanner):
-                  async def process(self,x):
-                      if x in ended or any(p not in ended for p in g.predecessors(x)):errors.append(key(x))
-                      starts.append(x)
-                      result=await super().process(x)
-                      if not result:failed.add(x)
-                      ended.add(x)
-                      return result
-              class OfflineAction(module.Filter):
-                  async def apply(self,x):
-                      await asyncio.sleep(0)
-                      role=roles.get(key(x))
-                      if role=='skip':raise OfflineSkip(x)
-                      if role=='retry':
-                          data=await self.pipeline.req.get_text_from_url("https://example.invalid/offline")
-                          assert data=='ok'
-                      if role in ('dirty_error','retry','update'):
-                          x.meta_yaml.append('# in-memory test only')
-                          touched.add(x)
-                      if role in ('dirty_error','error'):raise RuntimeError('offline item failure')
-              scanner=TraceScanner(source)
-              scanner.threads=threads
-              scanner.add(module.ExcludeDisabled)
-              scanner.add(module.ExcludeDependencyPending,g)
-              scanner.add(OfflineAction)
-              random.seed(382)
-              with patch.object(aiopipe,'fetch_cached',fetch):
-                  await asyncio.wait_for(scanner._async_run(),timeout=100)
-              assert not errors and len(starts)==len(g) and ended==set(g)
-              assert attempts==[("https://example.invalid/offline","text")]*2,attempts
-              assert failed=={x for x in g if status[x]!='Updated'}
-              records={path:reason for path,reason in scanner.status}
-              wanted={key(x):status[x] for x in g if status[x] not in ('Updated','error')}
-              assert len(records)==len(scanner.status)
-              assert {p:r.name for p,r in records.items()}==wanted
-              count=Counter(status.values())
-              assert count["error"]>=2 and count["OfflineSkip"] and count["DependencyPending"]
-              del count['error']
-              assert count==scanner.stats,(count,scanner.stats)
+          import re
+          from collections import Counter
+          from collections.abc import Mapping
+          from packaging.version import Version
+
+          def key(x):
+              return x.reldir.as_posix()
+
+          def catalog(g):
+              rx=re.compile(r"""(?m)^\s*\{%\s*set\s+version\s*=\s*["']([0-9]+\.[0-9]+\.[0-9]+)["']\s*%\}""")
+              offers={}
               for x in g:
-                  if status[x]=="DependencyPending":
-                      assert set(records[key(x)].args[0].split(', '))==set(map(key,expected[x]))
-              assert changed==touched=={x for x in g if x.is_modified()}
-              assert original==(tuple(g),set(g.edges))
-              for x in touched:
-                  assert x.meta_yaml.pop()=='# in-memory test only'
+                  if not key(x).startswith("bioconductor-") or "/" in key(x):
+                      continue
+                  newer=root.parent/'later'/'recipes'/x.reldir/'meta.yaml'
+                  if not newer.is_file():continue
+                  a=rx.search(x.path.read_text())
+                  b=rx.search(newer.read_text())
+                  if not a or not b or a[1]!=str(x.version) or Version(b[1])<=Version(a[1]):continue
+                  src=x.meta.get('source')
+                  if not isinstance(src,Mapping):continue
+                  urls=src.get('url')
+                  if isinstance(urls,str):urls=[urls]
+                  if not urls or not all(a[1] in u for u in urls):continue
+                  offers[key(x)]=(a[1],b[1])
+              print("DATA eligible numeric version transitions",len(offers),sorted(offers.items())[:4])
+              assert len(offers)>2 and offers["bioconductor-biocgenerics"][1]=="0.58.1"
+              return offers
+
+          def plan(g,offers):
+              changed=set()
+              outcomes={}
+              pending={}
+              for x in nx.topological_sort(g):
+                  k=key(x)
+                  enabled=x.get('extra',{}).get('autobump',{}).get('enable')
+                  waiting=set()
+                  for p in g.predecessors(x):
+                      waiting.update(pending[key(p)])
+                      if key(p) in changed:waiting.add(key(p))
+                  pending[k]=waiting
+                  if enabled is not None and not enabled:status='IsDisabled'
+                  elif '/' in k and not enabled:status='IsSubRecipe'
+                  elif waiting:status='DependencyPending'
+                  elif k in offers:
+                      status='changed'
+                      changed.add(k)
+                  else:status='unchanged'
+                  outcomes[k]=(status,offers[k][1] if k in changed else str(x.version))
+              print('DATA expected',dict(Counter(v[0]for v in outcomes.values())), 'offered but deferred',sum(outcomes[k][0]=='DependencyPending' for k in offers))
+              assert 'bioconductor-biocgenerics' in changed and outcomes['bioconductor-iranges'][0]=='DependencyPending'
+              return outcomes,pending
+
+          async def trial(module,source,offers,workers,shuffle,ref):
+              g=source.dag
+              assert nx.is_directed_acyclic_graph(g) and not g.is_multigraph()
+              expected,pending=plan(g,offers)
               assert not any(x.is_modified() for x in g)
-              print('MATCH',module.__name__,threads,shuffle,len(ended),'retried',len(attempts),'modified',len(touched),dict(Counter(status.values())))
-              return [key(x)for x in starts],{key(x):status[x] for x in g}
-          
-          async def compare(cold,warm):
-              roles=design(cold)
-              baseline=None
-              for label,g in [('cold',cold),('warm',warm)]:
-                  print('INPUT',label,len(g),g.number_of_edges(),nx.is_frozen(g),len(roles))
-                  assert nx.is_directed_acyclic_graph(g)
-                  for threads,shuffle in [(1,False),(3,True)]:
-                      a=await trial(old,g,roles,threads,shuffle)
-                      b=await trial(new,g,roles,threads,shuffle)
-                      if not shuffle:assert a[0]==b[0]
-                      if baseline is None:baseline=a[1]
-                      assert a[1]==b[1]==baseline
-                      print("PAIR",label,threads,shuffle,"same dispatch",a[0]==b[0],"status matches",len(b[1]))
-              print("SUMMARY eight scans checked against independent dependency propagation")
+              source.shuffle=shuffle
+              seen=set()
+              calls=[]
+              order=[]
+              problems=[]
+              class Trace(module.Scanner):
+                  async def process(self,x):
+                      k=key(x)
+                      order.append(k)
+                      if k in seen or any(key(p) not in seen for p in g.predecessors(x)):
+                          problems.append(k)
+                      ok=await super().process(x)
+                      if not ok and expected[k][0] in ('changed','unchanged'):
+                          problems.append((k,'filter error'))
+                      seen.add(k)
+                      return ok
+              class OfflineVersions(module.UpdateVersion):
+                  async def get_version_map(self,x):
+                      await asyncio.sleep(0)
+                      k=key(x)
+                      calls.append(k)
+                      versions={x.version:{}}
+                      if k in offers:
+                          previous,latest=offers[k]
+                          assert previous==str(x.version)
+                          urls=x.meta['source']['url']
+                          if isinstance(urls,str):urls=[urls]
+                          versions[latest]={url:{'link':url.replace(previous,latest),'version':latest} for url in urls}
+                      return versions
+              scanner=Trace(source)
+              scanner.threads=workers
+              scanner.add(module.ExcludeDisabled)
+              scanner.add(module.ExcludeSubrecipe)
+              scanner.add(module.ExcludeDependencyPending,g)
+              scanner.add(module.LoadRecipe)
+              scanner.add(OfflineVersions)
+              random.seed(382)
+              await asyncio.wait_for(scanner._async_run(),timeout=330)
+              assert len(seen)==len(order)==len(g) and not problems,(len(seen),len(order),problems[:12])
+              reasons={k:reason for k,reason in scanner.status}
+              assert len(reasons)==len(scanner.status)
+              outcomes={}
+              for x in g:
+                  k=key(x)
+                  status=reasons[k].name if k in reasons else ('changed' if x.is_modified() else 'unchanged')
+                  assert (status,str(x.version))==expected[k],(k,status,x.version,expected[k])
+                  if status=='DependencyPending':
+                      assert set(reasons[k].args[0].split(', '))==pending[k],k
+                  if status=='changed':
+                      assert int(x.meta['build']['number'])==0
+                      assert str(x.orig.version)==offers[k][0]
+                  outcomes[k]=(status,str(x.version),x.dump() if x.is_modified() else None)
+              assert set(calls)=={k for k,v in expected.items() if v[0] in ('changed','unchanged')} and len(calls)==len(set(calls))
+              if ref is not None:assert outcomes==ref
+              print('MATCH',module.__name__,workers,shuffle,len(g),g.number_of_edges(),len(calls),'lookups',dict(Counter(v[0]for v in outcomes.values())))
+              return outcomes,order
+
           def main():
               os.chdir(root.parent/'recipes-repo')
               logging.disable(logging.CRITICAL)
               configure_cache_root(root.parent/'state')
               set_max_threads(3)
-              def load():
-                  return new.RecipeGraphSource(Path('recipes').resolve(),['bioconductor-*'],[],False,load_config(Path('config.yml'))).dag
-              assert not list((root.parent/'state'/'graph-v1').glob('*.json'))
-              cold=load()
-              assert list((root.parent/'state'/'graph-v1').glob('*.json'))
-              warm=load()
-              assert len(cold)==len(warm)==3941
-              asyncio.run(compare(cold,warm))
+              cfg=load_config(Path('config.yml'))
+              baseline=None
+              for workers,shuffle in [(1,False),(3,True)]:
+                  orders=[]
+                  for module in (old,new):
+                      source=module.RecipeGraphSource(Path('recipes').resolve(),['bioconductor-*'],[],shuffle,cfg)
+                      if baseline is None:offers=catalog(source.dag)
+                      result,order=asyncio.run(trial(module,source,offers,workers,shuffle,baseline))
+                      if baseline is None:baseline=result
+                      orders.append(order)
+                  print('PAIR',workers,shuffle,'dispatch identical',orders[0]==orders[1])
+                  if not shuffle:assert orders[0]==orders[1]
+              print('RESULT four uncapped scans match versions, status, pending ancestors, changed recipe text and build resets')
           if __name__=='__main__':main()
           PY
           pixi run python -u verify_ready.py
           git diff --exit-code HEAD -- bioconda_utils/autobump.py test/test_recipe_graph_source.py
           git -C ../recipes-repo diff --exit-code
           git -C ../recipes-repo diff --exit-code HEAD -- recipes
+          git -C ../later diff --exit-code HEAD -- recipes
