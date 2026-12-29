@@ -1,7 +1,7 @@
-name: Compare release updates against graphlib on identical cold and warm graphs
+name: Replay limited offline Bioconductor updates on identical recipe graphs
 on:
   push:
-    branches: ['verify/ready-matched-graphs-34bb4fc']
+    branches: ['verify/limited-version-replay-34bb4fc']
 permissions:
   contents: read
 jobs:
@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 18
     env:
       PYTHONHASHSEED: '0'
-      PYTHONDONTWRITEBYTECODE: '1' 
+      PYTHONDONTWRITEBYTECODE: '1'
     defaults:
       run:
         working-directory: utils
@@ -49,7 +49,7 @@ jobs:
           sparse-checkout: |
             recipes/bioconductor-*/meta.yaml
           sparse-checkout-cone-mode: false
-      - name: Compare offline release selection, deferrals, build numbers and text
+      - name: Check capped selection and actual proposed changes before writing recipes
         run: |
           test "$(git -C ../recipes-repo rev-parse HEAD)" = 7565147049dddd51776dc7350bb187cb9ee32076
           test "$(git -C ../later rev-parse HEAD)" = c57b6d9c34e799e8c8f85eabdf117952e9af9710
@@ -77,7 +77,7 @@ jobs:
           from collections import Counter
           from unittest.mock import patch
           from bioconda_utils import aiopipe
-          
+
           import re
           from collections import Counter
           from collections.abc import Mapping
@@ -131,7 +131,7 @@ jobs:
               assert 'bioconductor-biocgenerics' in changed and outcomes['bioconductor-iranges'][0]=='DependencyPending'
               return outcomes,pending
 
-          async def trial(module,source,offers,workers,shuffle,ref):
+          async def trial(module,source,offers,workers,shuffle,cap,ref):
               g=source.dag
               assert nx.is_directed_acyclic_graph(g) and not g.is_multigraph()
               expected,pending=plan(g,offers)
@@ -141,6 +141,8 @@ jobs:
               calls=[]
               order=[]
               problems=[]
+              finished={}
+              selected=[]
               class Trace(module.Scanner):
                   async def process(self,x):
                       k=key(x)
@@ -165,6 +167,17 @@ jobs:
                           if isinstance(urls,str):urls=[urls]
                           versions[latest]={url:{'link':url.replace(previous,latest),'version':latest} for url in urls}
                       return versions
+              class Capture(module.Filter):
+                  async def apply(self,x):
+                      k=key(x)
+                      if k in finished:
+                          problems.append((k,'duplicate'))
+                      changed=x.is_modified()
+                      if changed:
+                          selected.append(k)
+                          if int(x.meta['build']['number'])!=0 or str(x.orig.version)!=offers[k][0]:
+                              problems.append((k,'bad update'))
+                      finished[k]=('changed' if changed else 'unchanged',str(x.version),x.dump() if changed else None)
               scanner=Trace(source)
               scanner.threads=workers
               scanner.add(module.ExcludeDisabled)
@@ -172,26 +185,39 @@ jobs:
               scanner.add(module.ExcludeDependencyPending,g)
               scanner.add(module.LoadRecipe)
               scanner.add(OfflineVersions)
+              scanner.add(Capture)
+              if cap:scanner.add(module.MaxUpdates,cap)
               random.seed(382)
-              await asyncio.wait_for(scanner._async_run(),timeout=330)
-              assert len(seen)==len(order)==len(g) and not problems,(len(seen),len(order),problems[:12])
-              reasons={k:reason for k,reason in scanner.status}
-              assert len(reasons)==len(scanner.status)
-              outcomes={}
-              for x in g:
-                  k=key(x)
-                  status=reasons[k].name if k in reasons else ('changed' if x.is_modified() else 'unchanged')
-                  assert (status,str(x.version))==expected[k],(k,status,x.version,expected[k])
-                  if status=='DependencyPending':
-                      assert set(reasons[k].args[0].split(', '))==pending[k],k
-                  if status=='changed':
-                      assert int(x.meta['build']['number'])==0
-                      assert str(x.orig.version)==offers[k][0]
-                  outcomes[k]=(status,str(x.version),x.dump() if x.is_modified() else None)
-              assert set(calls)=={k for k,v in expected.items() if v[0] in ('changed','unchanged')} and len(calls)==len(set(calls))
-              if ref is not None:assert outcomes==ref
-              print('MATCH',module.__name__,workers,shuffle,len(g),g.number_of_edges(),len(calls),'lookups',dict(Counter(v[0]for v in outcomes.values())))
-              return outcomes,order
+              stopped=False
+              try:
+                  await asyncio.wait_for(scanner._async_run(),timeout=330)
+              except* EndProcessing:
+                  stopped=True
+              assert stopped==bool(cap) and not problems, (stopped,problems[:3])
+              assert len(order)==len(set(order)) and len(calls)==len(set(calls))
+              assert len(selected)==len(set(selected))
+              assert set(finished)<=set(calls)
+              assert set(selected)=={k for k,v in finished.items() if v[0]=='changed'}
+              if cap:
+                  assert cap<=len(selected)<=cap+workers-1
+                  assert scanner.filters[-1].count==len(selected)
+              else:
+                  assert len(order)==len(g)==len(seen)
+              outcomes=finished.copy()
+              for k,reason in scanner.status:
+                  assert k not in outcomes
+                  if reason.name=='DependencyPending':
+                      assert set(reason.args[0].split(', '))==pending[k],k
+                  outcomes[k]=(reason.name,expected[k][1],None)
+              for k,v in outcomes.items():
+                  assert v[:2]==expected[k],(k,v[:2],expected[k])
+                  if ref is not None:assert ref[k]==v,k
+              assert len(outcomes)>=len(order)-workers+1 and set(outcomes)<=set(order)
+              if not cap:
+                  assert set(outcomes)==set(expected)
+                  assert len(selected)==25
+              print('MATCH',module.__name__,workers,shuffle,'limit',cap,'started',len(order),'recorded',len(outcomes),'selected',len(selected),'lookups',len(calls))
+              return outcomes,order,selected
 
           def main():
               os.chdir(root.parent/'recipes-repo')
@@ -229,33 +255,37 @@ jobs:
                   # LoadRecipe replaces metadata, lines and orig before UpdateVersion.
                   # Keep the actual networkx view and node identities fixed across scans.
                   states={x:vars(x).copy() for x in g}
-                  for workers,shuffle in [(1,False),(3,True)]:
-                      orders=[]
+                  def run(module,workers,shuffle,cap,reference):
+                      for x,s in states.items():
+                          vars(x).clear()
+                          vars(x).update(s)
+                      assert [key(x) for x in g]==inputs[label]
+                      source=object.__new__(module.RecipeGraphSource)
+                      source.dag=g
+                      ans=asyncio.run(trial(module,source,offers,workers,shuffle,cap,reference))
+                      assert [key(x) for x in g]==inputs[label]
+                      assert {(key(x),key(y)) for x,y in g.edges}==edges
+                      return ans
+                  if baseline is None:
+                      baseline,serial,_=run(old,1,False,0,None)
+                      assert serial==expected_order
+                  for workers,shuffle in [(1,False),(3,False),(3,True)]:
+                      pair=[]
                       for module in (old,new):
-                          for x,s in states.items():
-                              vars(x).clear()
-                              vars(x).update(s)
-                          assert [key(x) for x in g]==inputs[label]
-                          assert all(not x.is_modified() for x in g)
-                          source=object.__new__(module.RecipeGraphSource)
-                          source.dag=g
-                          result,order=asyncio.run(trial(module,source,offers,workers,shuffle,baseline))
-                          if baseline is None:baseline=result
-                          orders.append(order)
-                          if not shuffle:
-                              assert order==expected_order,next((z for z in enumerate(zip(order,expected_order)) if z[1][0]!=z[1][1]),None)
-                          assert [key(x) for x in g]==inputs[label]
-                          assert {(key(x),key(y)) for x,y in g.edges}==edges
-                      print('PAIR',label,workers,shuffle,'same dispatch',orders[0]==orders[1])
-                      if not shuffle:
-                          assert orders[0]==orders[1]
-                          dispatch[label]=orders[0]
-                  del actual,g,states,source
-              for kind,series in [('input',inputs),('roots',roots),('serial',dispatch)]:
-                  a,b=series['cold'],series['warm']
-                  assert sorted(a)==sorted(b)
-                  print('CONTROL',kind,'cold vs warm differing positions',sum(x!=y for x,y in zip(a,b)), 'of',len(a))
-              print('RESULT eight uncapped scans match versions, status, pending ancestors, modified text and build numbers, serial dispatch matches graphlib per input')
+                          ans=run(module,workers,shuffle,10,baseline)
+                          if workers==1:
+                              assert ans[1]==expected_order[:len(ans[1])]
+                              assert len(ans[2])==10
+                          pair.append(ans)
+                      (s1,o1,u1),(s2,o2,u2)=pair
+                      common=set(u1)&set(u2)
+                      assert all(s1[k]==s2[k]==baseline[k] for k in common)
+                      if workers==1: assert pair[0]==pair[1]
+                      print('RESULT',label,'workers',workers,'shuffle',shuffle,'seed 382 limit 10','counts',len(u1),len(u2),'overlap',len(common),'same-order',o1==o2,'same-updates',u1==u2,flush=True)
+                      for which,u in [('parent',u1),('candidate',u2)]:
+                          print('CHOICES',label,workers,shuffle,which,','.join(u))
+                  del actual,g,states
+              print('SUMMARY Checked captured updates, text and build numbers against an uncapped serial run. No writes, network version lookups or checksum filters.')
           if __name__=='__main__':main()
           PY
           pixi run python -u verify_ready.py
