@@ -1,0 +1,429 @@
+name: Compare incremental scheduling with an exact shuffle control on Bioconductor recipes
+on:
+  push:
+    branches: ['verify/ready-reference-order-34bb4fc']
+permissions:
+  contents: read
+jobs:
+  graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 27
+    env:
+      PYTHONHASHSEED: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        working-directory: utils
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          path: utils
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm both versions and prepare reference
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 34bb4fc059320cd01f3d76eb234340f47688d8e0
+          test "$(git rev-parse HEAD^)" = 83dcd4ae72328c47965fc98c93d07484389ffa5e
+          git show HEAD^:bioconda_utils/autobump.py > ../oldbump.py
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e
+        with:
+          manifest-path: utils/pixi.toml
+          pixi-version: latest
+          environments: default
+      - name: Install via Pixi
+        run: pixi run install
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: 7565147049dddd51776dc7350bb187cb9ee32076
+          path: recipes-repo
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: bioconda/bioconda-recipes
+          ref: c57b6d9c34e799e8c8f85eabdf117952e9af9710
+          path: later
+          persist-credentials: false
+          sparse-checkout: |
+            recipes/bioconductor-*/meta.yaml
+          sparse-checkout-cone-mode: false
+      - name: Check capped selection and actual proposed changes before writing recipes
+        run: |
+          test "$(git -C ../recipes-repo rev-parse HEAD)" = 7565147049dddd51776dc7350bb187cb9ee32076
+          test "$(git -C ../later rev-parse HEAD)" = c57b6d9c34e799e8c8f85eabdf117952e9af9710
+          git -C ../later log -1 --format=%H
+          git -C ../recipes-repo log -1 --format=%H
+          git diff --exit-code HEAD -- bioconda_utils
+          find ../recipes-repo/recipes -type f -exec chmod a-w {} +
+          cp ../oldbump.py bioconda_utils/before_autobump.py
+          python - <<'PY'
+          from pathlib import Path
+          orig=Path('bioconda_utils/autobump.py').read_text()
+          key='                random.shuffle(ready)\n'
+          assert orig.count(key)==1
+          alt=orig.replace(key,"                # Comparison only. Keep exactly the parent's shuffle inputs and\n                # random state. A batch of zero or one needs no reordering.\n                shuffled = list(remaining)\n                random.shuffle(shuffled)\n                if len(ready) > 1:\n                    batch = set(ready)\n                    ready = [recipe for recipe in shuffled if recipe in batch]\n")
+          Path('bioconda_utils/strict_autobump.py').write_text(alt)
+          PY
+          diff -u bioconda_utils/autobump.py bioconda_utils/strict_autobump.py || [ $? = 1 ]
+          cat > verify_ready.py <<'PY'
+          import asyncio, graphlib, logging, os, random, sys, time
+          from pathlib import Path
+          from collections import defaultdict
+          import networkx as nx
+          from bioconda_utils import autobump as new, before_autobump as old, strict_autobump as strict
+          from bioconda_utils.config import load_config
+          from bioconda_utils.support.caching import configure_cache_root
+          from bioconda_utils.support.parallel import set_max_threads
+          root=Path(__file__).resolve().parent
+          assert Path(new.__file__).resolve()==root/'bioconda_utils/autobump.py'
+          assert Path(old.__file__).resolve()==root/'bioconda_utils/before_autobump.py'
+          print('ENV',sys.version,nx.__version__)
+          from bioconda_utils.aiopipe import EndProcessing
+          from bioconda_utils.recipe import Recipe
+
+          from collections import Counter
+          from unittest.mock import patch
+          from bioconda_utils import aiopipe
+
+          import re
+          from collections import Counter
+          from collections.abc import Mapping
+          from packaging.version import Version
+
+          def key(x):
+              return x.reldir.as_posix()
+
+          def catalog(g):
+              rx=re.compile(r"""(?m)^\s*\{%\s*set\s+version\s*=\s*["']([0-9]+\.[0-9]+\.[0-9]+)["']\s*%\}""")
+              offers={}
+              for x in g:
+                  if not key(x).startswith("bioconductor-") or "/" in key(x):
+                      continue
+                  newer=root.parent/'later'/'recipes'/x.reldir/'meta.yaml'
+                  if not newer.is_file():continue
+                  a=rx.search(x.path.read_text())
+                  b=rx.search(newer.read_text())
+                  if not a or not b or a[1]!=str(x.version) or Version(b[1])<=Version(a[1]):continue
+                  src=x.meta.get('source')
+                  if not isinstance(src,Mapping):continue
+                  urls=src.get('url')
+                  if isinstance(urls,str):urls=[urls]
+                  if not urls or not all(a[1] in u for u in urls):continue
+                  offers[key(x)]=(a[1],b[1])
+              print("DATA eligible numeric version transitions",len(offers),sorted(offers.items())[:4])
+              assert len(offers)>2 and offers["bioconductor-biocgenerics"][1]=="0.58.1"
+              return offers
+
+          def plan(g,offers):
+              changed=set()
+              outcomes={}
+              pending={}
+              for x in nx.topological_sort(g):
+                  k=key(x)
+                  enabled=x.get('extra',{}).get('autobump',{}).get('enable')
+                  waiting=set()
+                  for p in g.predecessors(x):
+                      waiting.update(pending[key(p)])
+                      if key(p) in changed:waiting.add(key(p))
+                  pending[k]=waiting
+                  if enabled is not None and not enabled:status='IsDisabled'
+                  elif '/' in k and not enabled:status='IsSubRecipe'
+                  elif waiting:status='DependencyPending'
+                  elif k in offers:
+                      status='changed'
+                      changed.add(k)
+                  else:status='unchanged'
+                  outcomes[k]=(status,offers[k][1] if k in changed else str(x.version))
+              print('DATA expected',dict(Counter(v[0]for v in outcomes.values())), 'offered but deferred',sum(outcomes[k][0]=='DependencyPending' for k in offers))
+              assert 'bioconductor-biocgenerics' in changed and outcomes['bioconductor-iranges'][0]=='DependencyPending'
+              return outcomes,pending
+
+          async def trial(module,source,offers,workers,shuffle,cap,ref,seed):
+              g=source.dag
+              assert nx.is_directed_acyclic_graph(g) and not g.is_multigraph()
+              expected,pending=plan(g,offers)
+              assert not any(x.is_modified() for x in g)
+              source.shuffle=shuffle
+              seen=set()
+              calls=[]
+              order=[]
+              problems=[]
+              finished={}
+              selected=[]
+              class Trace(module.Scanner):
+                  async def process(self,x):
+                      k=key(x)
+                      order.append(k)
+                      if k in seen or any(key(p) not in seen for p in g.predecessors(x)):
+                          problems.append(k)
+                      ok=await super().process(x)
+                      if not ok and expected[k][0] in ('changed','unchanged'):
+                          problems.append((k,'filter error'))
+                      seen.add(k)
+                      return ok
+              class OfflineVersions(module.UpdateVersion):
+                  async def get_version_map(self,x):
+                      await asyncio.sleep(0)
+                      k=key(x)
+                      calls.append(k)
+                      versions={x.version:{}}
+                      if k in offers:
+                          previous,latest=offers[k]
+                          assert previous==str(x.version)
+                          urls=x.meta['source']['url']
+                          if isinstance(urls,str):urls=[urls]
+                          versions[latest]={url:{'link':url.replace(previous,latest),'version':latest} for url in urls}
+                      return versions
+              class Capture(module.Filter):
+                  async def apply(self,x):
+                      k=key(x)
+                      if k in finished:
+                          problems.append((k,'duplicate'))
+                      changed=x.is_modified()
+                      if changed:
+                          selected.append(k)
+                          if int(x.meta['build']['number'])!=0 or str(x.orig.version)!=offers[k][0]:
+                              problems.append((k,'bad update'))
+                      finished[k]=('changed' if changed else 'unchanged',str(x.version),x.dump() if changed else None)
+              scanner=Trace(source)
+              scanner.threads=workers
+              scanner.add(module.ExcludeDisabled)
+              scanner.add(module.ExcludeSubrecipe)
+              scanner.add(module.ExcludeDependencyPending,g)
+              scanner.add(module.LoadRecipe)
+              scanner.add(OfflineVersions)
+              scanner.add(Capture)
+              if cap:scanner.add(module.MaxUpdates,cap)
+              random.seed(seed)
+              stopped=False
+              start=time.perf_counter()
+              try:
+                  await asyncio.wait_for(scanner._async_run(),timeout=330)
+              except* EndProcessing:
+                  stopped=True
+              elapsed=time.perf_counter()-start
+              assert stopped==bool(cap) and not problems, (stopped,problems[:3])
+              assert len(order)==len(set(order)) and len(calls)==len(set(calls))
+              assert len(selected)==len(set(selected))
+              assert set(finished)<=set(calls)
+              assert set(selected)=={k for k,v in finished.items() if v[0]=='changed'}
+              if cap:
+                  assert cap<=len(selected)<=cap+workers-1
+                  assert scanner.filters[-1].count==len(selected)
+              else:
+                  assert len(order)==len(g)==len(seen)
+              outcomes=finished.copy()
+              for k,reason in scanner.status:
+                  assert k not in outcomes
+                  if reason.name=='DependencyPending':
+                      assert set(reason.args[0].split(', '))==pending[k],k
+                  outcomes[k]=(reason.name,expected[k][1],None)
+              for k,v in outcomes.items():
+                  assert v[:2]==expected[k],(k,v[:2],expected[k])
+                  if ref is not None:assert ref[k]==v,k
+              assert len(outcomes)>=len(order)-workers+1 and set(outcomes)<=set(order)
+              if not cap:
+                  assert set(outcomes)==set(expected)
+                  assert len(selected)==25
+              print('MATCH',module.__name__,workers,shuffle,'limit',cap,'started',len(order),'recorded',len(outcomes),'selected',len(selected),'lookups',len(calls))
+              return outcomes,order,selected,elapsed
+
+          class Blocked(Exception): pass
+
+          def fixed_trace(graph,seed):
+              # Build one completion trace independently of either implementation.
+              ref=graphlib.TopologicalSorter({k:tuple(graph.predecessors(k)) for k in graph})
+              try: ref.prepare()
+              except graphlib.CycleError: pass
+              rng=random.Random(seed)
+              active=list(ref.get_ready())
+              trace=[]
+              while active:
+                  at=rng.randrange(len(active))
+                  active[at],active[-1]=active[-1],active[at]
+                  k=active.pop()
+                  trace.append(k)
+                  ref.done(k)
+                  active.extend(ref.get_ready())
+              rank={k:i for i,k in enumerate(trace,1)}
+              batches=defaultdict(list)
+              for k in graph:
+                  if k in rank:
+                      ready_at=max((rank[p] for p in graph.predecessors(k)),default=0)
+                      assert ready_at<rank[k]
+                      batches[ready_at].append(k)
+              # A cycle or downstream dependency accounts for every omitted recipe.
+              cyclic=set()
+              for group in nx.strongly_connected_components(graph):
+                  if len(group)>1 or any(graph.has_edge(x,x) for x in group):
+                      cyclic.update(group)
+              blocked=cyclic.copy()
+              for k in cyclic: blocked.update(nx.descendants(graph,k))
+              assert blocked==set(graph)-set(trace)
+              print('INPUT seed',seed,'eligible',len(trace),'cyclic',len(cyclic),'downstream',len(blocked-cyclic),'initial',len(batches[0]),'largest later batch',max(len(b)for i,b in batches.items()if i))
+              return trace,batches
+
+          class Playback:
+              def __init__(self,trace):
+                  self.trace=trace
+                  self.i=0
+                  self.issued=defaultdict(list)
+                  self.ack=0
+              async def put(self,item):
+                  self.issued[self.i].append(item)
+              async def get(self):
+                  if self.i==len(self.trace):raise Blocked
+                  x=self.trace[self.i]
+                  self.i+=1
+                  return x
+              def task_done(self):
+                  self.ack+=1
+
+          def replay(g,seed,shuffle):
+              # Fixed valid completion order from graphlib, independent of the queue.
+              trace,batches=fixed_trace(g,seed)
+              assert len(trace)==len(g)
+              edges=list(g.edges)
+              nodes=list(g)
+              states={}
+              outputs={}
+              for impl in (old,strict,new):
+                  src=object.__new__(impl.RecipeGraphSource)
+                  src.dag=g
+                  src.shuffle=shuffle
+                  q=Playback(trace)
+                  random.seed(seed)
+                  swaps=[]
+                  orig=random.shuffle
+                  def watch(seq):
+                      swaps.append(max(0,len(seq)-1))
+                      orig(seq)
+                  with patch.object(random,'shuffle',watch):
+                      asyncio.run(src.queue_items(q,q))
+                  assert q.i==q.ack==len(g)
+                  assert set(q.issued)==set(batches)
+                  assert all(len(values)==len(batches[i]) and set(values)==set(batches[i])for i,values in q.issued.items())
+                  assert not shuffle or len(swaps)==len(g)
+                  states[impl]=random.getstate()
+                  outputs[impl]=q.issued
+                  assert list(g)==nodes and list(g.edges)==edges
+                  if not shuffle:assert q.issued==batches and not swaps
+                  if shuffle:assert sum(swaps)==(len(g)*(len(g)-1)//2 if impl in (old,strict) else sum(len(x)-1 for x in batches.values()))
+                  print('TRACE',impl.__name__,seed,shuffle,'finished',q.i,'batches',len(batches),'shuffle swaps',sum(swaps))
+              assert states[old]==states[strict] and outputs[old]==outputs[strict]
+              print('ORDER',seed,shuffle,'identical dispatch and RNG for old + strict, new also exactly equal?',outputs[old]==outputs[new],states[old]==states[new])
+
+          def main():
+              os.chdir(root.parent/'recipes-repo')
+              logging.disable(logging.CRITICAL)
+              configure_cache_root(root.parent/'state')
+              set_max_threads(3)
+              cfg=load_config(Path('config.yml'))
+              baseline=None
+              roots={}
+              inputs={}
+              dispatch={}
+              first_edges=None
+              for label in ('cold','warm'):
+                  cache=list((root.parent/'state'/'graph-v1').glob('*.json'))
+                  assert bool(cache)==(label=='warm')
+                  actual=new.RecipeGraphSource(Path('recipes').resolve(),['bioconductor-*'],[],False,cfg)
+                  g=actual.dag
+                  offers=catalog(g)
+                  edges={(key(x),key(y)) for x,y in g.edges}
+                  if first_edges is None:first_edges=edges
+                  assert first_edges==edges and len(g)==3938
+                  inputs[label]=[key(x) for x in g]
+                  roots[label]=[key(x) for x in g if not g.in_degree(x)]
+                  print('INPUT',label,'nodes',len(g),'edges',len(edges),'first roots',roots[label][:3])
+                  # For a single FIFO worker, each recipe joins the queue after its last
+                  # completed prerequisite. Use graphlib independently of either scheduler.
+                  sorter=graphlib.TopologicalSorter({key(x):set(map(key,g.predecessors(x))) for x in g})
+                  sorter.prepare()
+                  rank={name:i for i,name in enumerate(inputs[label])}
+                  expected_order=sorted(sorter.get_ready(),key=rank.__getitem__)
+                  for name in expected_order:
+                      sorter.done(name)
+                      expected_order.extend(sorted(sorter.get_ready(),key=rank.__getitem__))
+                  assert len(expected_order)==len(g) and not sorter.is_active()
+                  # LoadRecipe replaces metadata, lines and orig before UpdateVersion.
+                  # Keep the actual networkx view and node identities fixed across scans.
+                  states={x:vars(x).copy() for x in g}
+                  def run(module,workers,shuffle,cap,reference,seed):
+                      for x,s in states.items():
+                          vars(x).clear()
+                          vars(x).update(s)
+                      assert [key(x) for x in g]==inputs[label]
+                      source=object.__new__(module.RecipeGraphSource)
+                      source.dag=g
+                      ans=asyncio.run(trial(module,source,offers,workers,shuffle,cap,reference,seed))
+                      assert [key(x) for x in g]==inputs[label]
+                      assert {(key(x),key(y)) for x,y in g.edges}==edges
+                      return ans
+                  if label=='cold':
+                      baseline,serial,selected,elapsed=run(old,1,False,0,None,382)
+                      assert serial==expected_order and len(selected)==25 and len(baseline)==3938
+                      print('REFERENCE',len(baseline),'selected',len(selected),'expected removals',sum(v[0]=='DependencyPending' for v in baseline.values()))
+                      del actual,g,states
+                      continue
+                  assert set(inputs['cold'])==set(inputs['warm'])
+                  print('GRAPH same node set and edges, input order preserved across runs, cold == warm',inputs['cold']==inputs['warm'])
+                  seeds=(382,19,73,203)
+                  def focused(module,workers,shuffle,cap,seed):
+                      outcomes,order,selected,elapsed=run(module,workers,shuffle,cap,baseline,seed)
+                      if not cap:
+                          assert outcomes==baseline and len(outcomes)==3938 and len(selected)==25
+                      assert set(selected)<={k for k,value in baseline.items() if value[0]=='changed'}
+                      return order,selected,elapsed
+                  replay(g,382,False)
+                  for seed in (382,19):
+                      replay(g,seed,True)
+                  print('CPU',next(x for x in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in x))
+                  import statistics, itertools
+                  methods={'A':old,'B':strict,'C':new}
+                  # Warm all three, then one of each order. The graph and version offers
+                  # stay fixed while the process scans 3938 entries without network calls.
+                  timings={k:[] for k in methods}
+                  for it,perm in enumerate([tuple('CBA')]+list(itertools.permutations('ABC'))):
+                      seed=(382,19,73,203,119,987,41)[it]
+                      orders={}
+                      selected={}
+                      for k in perm:
+                          order,picked,elapsed=focused(methods[k],3,True,0,seed)
+                          orders[k]=order
+                          selected[k]=picked
+                          if it:timings[k].append(elapsed)
+                      assert set(selected['A'])==set(selected['B'])==set(selected['C'])
+                      print('FULL',seed,perm,'exact dispatch AB / AC',orders['A']==orders['B'],orders['A']==orders['C'],'same pick order AB / AC',selected['A']==selected['B'],selected['A']==selected['C'])
+                  print('TIMINGS',timings)
+                  for k in 'BC':
+                      a,b=timings['A'],timings[k]
+                      assert len(a)==len(b)==6
+                      print('RESULT',k,'original and alternative medians s',statistics.median(a),statistics.median(b),'paired %',statistics.median(100*(1-y/x)for x,y in zip(a,b)),'wins',sum(y<x for x,y in zip(a,b)),'of 6')
+                  for workers,shuffle in [(1,True),(3,True),(1,False),(3,False)]:
+                      for i,seed in enumerate(seeds if shuffle else (382,)):
+                          picks={}
+                          orders={}
+                          for k in ('ABC' if i%2==0 else 'CBA'):
+                              order,selected,_=focused(methods[k],workers,shuffle,10,seed)
+                              if workers==1:
+                                  assert len(selected)==10
+                                  if not shuffle:assert order==expected_order[:len(order)]
+                              picks[k]=selected
+                              orders[k]=order
+                          if workers==1:
+                              assert orders['A']==orders['B'] and picks['A']==picks['B']
+                              if not shuffle:assert orders['A']==orders['C'] and picks['A']==picks['C']
+                          print('LIMIT',workers,shuffle,seed,'sizes',[len(picks[k])for k in 'ABC'],'AB AC overlap',[len(set(picks['A'])&set(picks[k]))for k in 'BC'],'same dispatch',[orders['A']==orders[k] for k in 'BC'],'same pick order',[picks['A']==picks[k] for k in 'BC'])
+                  print('PASS 21 warm uncapped runs and 30 capped runs vs cold upstream reference. Status, version and recipe text compared by key. No writes or remote lookups.')
+                  del actual,g,states
+              print('SUMMARY Offline version map from original and later snapshots. No recipe writes, network lookups, checksum filters or PRs.')
+          if __name__=='__main__':main()
+          PY
+          pixi run python -u verify_ready.py
+          git diff --exit-code HEAD -- bioconda_utils/autobump.py test/test_recipe_graph_source.py
+          git -C ../recipes-repo diff --exit-code
+          git -C ../recipes-repo diff --exit-code HEAD -- recipes
+          git -C ../later diff --exit-code HEAD -- recipes
