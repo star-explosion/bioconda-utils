@@ -1,7 +1,7 @@
-name: Compare cold and warm autobump order with the same eligible recipe paths
+name: Check autobump dependency deferrals after skips, errors and a transient retry
 on:
   push:
-    branches: ['verify/ready-cache-order-34bb4fc']
+    branches: ['verify/ready-pending-retry-34bb4fc']
 permissions:
   contents: read
 jobs:
@@ -40,7 +40,7 @@ jobs:
           ref: ca5c6d0f7e4793d9913a4a0af15a465e0df09d4a
           path: recipes-repo
           persist-credentials: false
-      - name: Check the real MaxUpdates filter and dispatch order on the Bioconductor dependency graph
+      - name: Check real pending dependency filters and simulated outcomes on the Bioconductor graph
         run: |
           test "$(git -C ../recipes-repo rev-parse HEAD)" = ca5c6d0f7e4793d9913a4a0af15a465e0df09d4a
           git diff --exit-code HEAD -- bioconda_utils
@@ -62,109 +62,132 @@ jobs:
           from bioconda_utils.aiopipe import EndProcessing
           from bioconda_utils.recipe import Recipe
 
-          async def run(mod,graph,eligible,threads,cap,delay,index,node_order):
-              source=object.__new__(mod.RecipeGraphSource)
-              source.dag=graph
-              source.shuffle=False
-              random.seed(143)
-              started=[]
-              seen=set()
-              order=[]
-              updates=[]
-              invalid=[]
-              class InMemoryChange(mod.Filter):
-                  async def apply(self,item):
-                      if item in seen or any(p not in seen for p in graph.predecessors(item)):
-                          invalid.append(item)
-                      started.append(item)
-                      slot=(index[item] * 131 + 29) % 7
-                      if delay=='timers':
-                          await asyncio.sleep((0.0004,0.0009,0.0014,0.0021,0.0033,0.006,0.009)[slot])
-                      else:
-                          for _ in range(1+slot):
-                              await asyncio.sleep(0)
-                      seen.add(item)
-                      order.append(item)
-                      if item in eligible:
-                          item.meta_yaml.append('# offline update')
-                          updates.append(item)
-              scanner=mod.Scanner(source)
+          from collections import Counter
+          from unittest.mock import patch
+          from bioconda_utils import aiopipe
+          
+          def key(x):return x.reldir.as_posix()
+          def disabled(x):
+              return x.get("extra",{}).get("autobump",{}).get("enable") is False
+          def design(g):
+              roots=sorted((x for x in g if not g.in_degree(x) and 0<g.out_degree(x)<=6 and not disabled(x)),key=key)
+              assert len(roots)>5
+              roles={key(x):label for x,label in zip(roots,("retry","skip","error","dirty_error","update"))}
+              for i,x in enumerate(sorted(g,key=key)):
+                  if not g.in_degree(x):continue
+                  if i%41==1:roles[key(x)]="update"
+                  elif i%41==2:roles[key(x)]="error"
+                  elif i%41==3:roles[key(x)]="skip"
+              return roles
+          def plan(g,roles):
+              # Propagate the modified ancestors along each edge independently of the scanner.
+              pending={}
+              status={}
+              changed=set()
+              for x in nx.topological_sort(g):
+                  deps=set()
+                  for parent in g.predecessors(x):
+                      deps.update(pending[parent])
+                      if parent in changed:deps.add(parent)
+                  pending[x]=deps
+                  role=roles.get(key(x))
+                  if disabled(x):status[x]='IsDisabled'
+                  elif deps:status[x]='DependencyPending'
+                  elif role=='skip':status[x]='OfflineSkip'
+                  elif role in ('dirty_error','error'):
+                      status[x]='error'
+                      if role=='dirty_error':changed.add(x)
+                  else:
+                      status[x]='Updated'
+                      if role in ('retry','update'):changed.add(x)
+              return pending,status,changed
+          
+          async def trial(module,g,roles,threads,shuffle):
+              expected,status,changed=plan(g,roles)
+              assert not any(x.is_modified() for x in g)
+              original=(tuple(g),set(g.edges))
+              source=object.__new__(module.RecipeGraphSource)
+              source.dag=g
+              source.shuffle=shuffle
+              starts=[]
+              ended=set()
+              failed=set()
+              touched=set()
+              errors=[]
+              attempts=[]
+              class OfflineSkip(module.EndProcessingItem):
+                  template="skip in offline check"
+              async def fetch(session,url,mode):
+                  attempts.append((url,mode))
+                  if len(attempts)==1:raise TimeoutError('offline transient failure')
+                  return 'ok'
+              class TraceScanner(module.Scanner):
+                  async def process(self,x):
+                      if x in ended or any(p not in ended for p in g.predecessors(x)):errors.append(key(x))
+                      starts.append(x)
+                      result=await super().process(x)
+                      if not result:failed.add(x)
+                      ended.add(x)
+                      return result
+              class OfflineAction(module.Filter):
+                  async def apply(self,x):
+                      await asyncio.sleep(0)
+                      role=roles.get(key(x))
+                      if role=='skip':raise OfflineSkip(x)
+                      if role=='retry':
+                          data=await self.pipeline.req.get_text_from_url("https://example.invalid/offline")
+                          assert data=='ok'
+                      if role in ('dirty_error','retry','update'):
+                          x.meta_yaml.append('# in-memory test only')
+                          touched.add(x)
+                      if role in ('dirty_error','error'):raise RuntimeError('offline item failure')
+              scanner=TraceScanner(source)
               scanner.threads=threads
-              scanner.add(InMemoryChange)
-              if cap:
-                  scanner.add(mod.MaxUpdates,cap)
-              stopped=False
-              try:
+              scanner.add(module.ExcludeDisabled)
+              scanner.add(module.ExcludeDependencyPending,g)
+              scanner.add(OfflineAction)
+              random.seed(382)
+              with patch.object(aiopipe,'fetch_cached',fetch):
                   await asyncio.wait_for(scanner._async_run(),timeout=100)
-              except* EndProcessing:
-                  stopped=True
-              assert stopped==bool(cap) and not invalid
-              assert len(order)==len(seen) and len(updates)==len(set(updates))
-              assert set(updates)==(seen & eligible)
-              if cap:
-                  assert scanner.filters[-1].count==len(updates) and len(updates)>=cap
-                  if threads==1:assert len(updates)==cap
-              else:
-                  assert seen==set(graph) and set(updates)==eligible
-              for item in updates:
-                  assert item.is_modified()
-                  item.meta_yaml.pop()
-                  assert not item.is_modified()
-              # Reconstruct FIFO dispatch with graphlib from this run's actual completion trace.
-              topo=graphlib.TopologicalSorter({x:tuple(graph.predecessors(x)) for x in graph})
-              topo.prepare()
-              expected=sorted(topo.get_ready(),key=node_order.__getitem__)
-              for x in order:
-                  topo.done(x)
-                  expected.extend(sorted(topo.get_ready(),key=node_order.__getitem__))
-              assert len(started)==len(set(started)) and started==expected[:len(started)]
-              assert set(order)<=set(started) and len(started)-len(order)<=threads
-              if cap:assert cap<=len(updates)<=cap+threads-1
-              return tuple(map(index.get,started)),tuple(map(index.get,order)),tuple(map(index.get,updates))
-
+              assert not errors and len(starts)==len(g) and ended==set(g)
+              assert attempts==[("https://example.invalid/offline","text")]*2,attempts
+              assert failed=={x for x in g if status[x]!='Updated'}
+              records={path:reason for path,reason in scanner.status}
+              wanted={key(x):status[x] for x in g if status[x] not in ('Updated','error')}
+              assert len(records)==len(scanner.status)
+              assert {p:r.name for p,r in records.items()}==wanted
+              count=Counter(status.values())
+              assert count["error"]>=2 and count["OfflineSkip"] and count["DependencyPending"]
+              del count['error']
+              assert count==scanner.stats,(count,scanner.stats)
+              for x in g:
+                  if status[x]=="DependencyPending":
+                      assert set(records[key(x)].args[0].split(', '))==set(map(key,expected[x]))
+              assert changed==touched=={x for x in g if x.is_modified()}
+              assert original==(tuple(g),set(g.edges))
+              for x in touched:
+                  assert x.meta_yaml.pop()=='# in-memory test only'
+              assert not any(x.is_modified() for x in g)
+              print('MATCH',module.__name__,threads,shuffle,len(ended),'retried',len(attempts),'modified',len(touched),dict(Counter(status.values())))
+              return [key(x)for x in starts],{key(x):status[x] for x in g}
+          
           async def compare(cold,warm):
-              def path(r):return r.reldir.as_posix()
-              def shape(g):
-                  return set(map(path,g)),set((path(a),path(b))for a,b in g.edges)
-              names,edges=shape(cold)
-              assert (names,edges)==shape(warm) and len(names)==len(cold)==len(warm)
-              ordered=sorted(names)
-              non_roots={b for a,b in edges}
-              candidates={name for i,name in enumerate(ordered) if i%5==0 and name in non_roots}
-              blank={name:Recipe(Path.cwd()/('offline-%d'%i),Path.cwd()) for i,name in enumerate(ordered)}
-              index={blank[name]:i for i,name in enumerate(ordered)}
-              eligible={blank[name] for name in candidates}
-              print('INPUT stable updates from sorted recipe paths',len(eligible),'nodes',len(names),'edges',len(edges))
-              print('INPUT equal positions',sum(path(a)==path(b)for a,b in zip(cold,warm)),'of',len(names))
-              assert len(eligible)>200 and not any(r.is_modified() for r in eligible)
-              result={}
+              roles=design(cold)
+              baseline=None
               for label,g in [('cold',cold),('warm',warm)]:
-                  graph=nx.DiGraph()
-                  graph.add_nodes_from(blank[path(r)] for r in g)
-                  graph.add_edges_from((blank[path(a)],blank[path(b)]) for a,b in g.edges)
-                  assert nx.is_directed_acyclic_graph(graph)
-                  snapshot=(tuple(graph),set(graph.edges))
-                  node_order={r:i for i,r in enumerate(graph)}
-                  for style,threads,cap,n in [('turns',1,10,1),('turns',3,50,1),('turns',3,0,1),('timers',3,10,3),('timers',3,50,3)]:
-                      for trial in range(n):
-                          pair={}
-                          for mod in ([old,new] if trial%2==0 else [new,old]):
-                              pair[mod]=await run(mod,graph,eligible,threads,cap,style,index,node_order)
-                              assert snapshot==(tuple(graph),set(graph.edges))
-                              if not cap:assert set(pair[mod][2])==set(map(index.get,eligible))
-                          a,b=pair[old],pair[new]
-                          if style=='turns':
-                              assert a==b
-                              result[label,cap]=a
-                          shared=len(set(a[2][:cap]) & set(b[2][:cap])) if cap else len(set(a[2]) & set(b[2]))
-                          print('MATCH',label,style,threads,cap,trial,'counts',len(a[2]),len(b[2]),'shared within limit',shared,'identical sequence',a==b,flush=True)
-              for limit in [10,50,0]:
-                  a,b=result['cold',limit],result['warm',limit]
-                  print('RESULT controlled completions cold:warm limit',limit,'old and new shared updates',len(set(a[2])&set(b[2])),'of',len(a[2]),'same processed sequence',a[1]==b[1])
-              print('CHECK every dispatch prefix matched graphlib using the actual completion order')
+                  print('INPUT',label,len(g),g.number_of_edges(),nx.is_frozen(g),len(roles))
+                  assert nx.is_directed_acyclic_graph(g)
+                  for threads,shuffle in [(1,False),(3,True)]:
+                      a=await trial(old,g,roles,threads,shuffle)
+                      b=await trial(new,g,roles,threads,shuffle)
+                      if not shuffle:assert a[0]==b[0]
+                      if baseline is None:baseline=a[1]
+                      assert a[1]==b[1]==baseline
+                      print("PAIR",label,threads,shuffle,"same dispatch",a[0]==b[0],"status matches",len(b[1]))
+              print("SUMMARY eight scans checked against independent dependency propagation")
           def main():
               os.chdir(root.parent/'recipes-repo')
-              logging.disable(logging.WARNING)
+              logging.disable(logging.CRITICAL)
               configure_cache_root(root.parent/'state')
               set_max_threads(3)
               def load():
@@ -180,3 +203,4 @@ jobs:
           pixi run python -u verify_ready.py
           git diff --exit-code HEAD -- bioconda_utils/autobump.py test/test_recipe_graph_source.py
           git -C ../recipes-repo diff --exit-code
+          git -C ../recipes-repo diff --exit-code HEAD -- recipes
