@@ -1,7 +1,7 @@
-name: Replay numeric release transitions on the historical Bioconductor dependency graph
+name: Compare release updates against graphlib on identical cold and warm graphs
 on:
   push:
-    branches: ['verify/ready-release-replay-34bb4fc']
+    branches: ['verify/ready-matched-graphs-34bb4fc']
 permissions:
   contents: read
 jobs:
@@ -200,17 +200,62 @@ jobs:
               set_max_threads(3)
               cfg=load_config(Path('config.yml'))
               baseline=None
-              for workers,shuffle in [(1,False),(3,True)]:
-                  orders=[]
-                  for module in (old,new):
-                      source=module.RecipeGraphSource(Path('recipes').resolve(),['bioconductor-*'],[],shuffle,cfg)
-                      if baseline is None:offers=catalog(source.dag)
-                      result,order=asyncio.run(trial(module,source,offers,workers,shuffle,baseline))
-                      if baseline is None:baseline=result
-                      orders.append(order)
-                  print('PAIR',workers,shuffle,'dispatch identical',orders[0]==orders[1])
-                  if not shuffle:assert orders[0]==orders[1]
-              print('RESULT four uncapped scans match versions, status, pending ancestors, changed recipe text and build resets')
+              roots={}
+              inputs={}
+              dispatch={}
+              first_edges=None
+              for label in ('cold','warm'):
+                  cache=list((root.parent/'state'/'graph-v1').glob('*.json'))
+                  assert bool(cache)==(label=='warm')
+                  actual=new.RecipeGraphSource(Path('recipes').resolve(),['bioconductor-*'],[],False,cfg)
+                  g=actual.dag
+                  offers=catalog(g)
+                  edges={(key(x),key(y)) for x,y in g.edges}
+                  if first_edges is None:first_edges=edges
+                  assert first_edges==edges and len(g)==3938
+                  inputs[label]=[key(x) for x in g]
+                  roots[label]=[key(x) for x in g if not g.in_degree(x)]
+                  print('INPUT',label,'nodes',len(g),'edges',len(edges),'first roots',roots[label][:3])
+                  # For a single FIFO worker, each recipe joins the queue after its last
+                  # completed prerequisite. Use graphlib independently of either scheduler.
+                  sorter=graphlib.TopologicalSorter({key(x):set(map(key,g.predecessors(x))) for x in g})
+                  sorter.prepare()
+                  rank={name:i for i,name in enumerate(inputs[label])}
+                  expected_order=sorted(sorter.get_ready(),key=rank.__getitem__)
+                  for name in expected_order:
+                      sorter.done(name)
+                      expected_order.extend(sorted(sorter.get_ready(),key=rank.__getitem__))
+                  assert len(expected_order)==len(g) and not sorter.is_active()
+                  # LoadRecipe replaces metadata, lines and orig before UpdateVersion.
+                  # Keep the actual networkx view and node identities fixed across scans.
+                  states={x:vars(x).copy() for x in g}
+                  for workers,shuffle in [(1,False),(3,True)]:
+                      orders=[]
+                      for module in (old,new):
+                          for x,s in states.items():
+                              vars(x).clear()
+                              vars(x).update(s)
+                          assert [key(x) for x in g]==inputs[label]
+                          assert all(not x.is_modified() for x in g)
+                          source=object.__new__(module.RecipeGraphSource)
+                          source.dag=g
+                          result,order=asyncio.run(trial(module,source,offers,workers,shuffle,baseline))
+                          if baseline is None:baseline=result
+                          orders.append(order)
+                          if not shuffle:
+                              assert order==expected_order,next((z for z in enumerate(zip(order,expected_order)) if z[1][0]!=z[1][1]),None)
+                          assert [key(x) for x in g]==inputs[label]
+                          assert {(key(x),key(y)) for x,y in g.edges}==edges
+                      print('PAIR',label,workers,shuffle,'same dispatch',orders[0]==orders[1])
+                      if not shuffle:
+                          assert orders[0]==orders[1]
+                          dispatch[label]=orders[0]
+                  del actual,g,states,source
+              for kind,series in [('input',inputs),('roots',roots),('serial',dispatch)]:
+                  a,b=series['cold'],series['warm']
+                  assert sorted(a)==sorted(b)
+                  print('CONTROL',kind,'cold vs warm differing positions',sum(x!=y for x,y in zip(a,b)), 'of',len(a))
+              print('RESULT eight uncapped scans match versions, status, pending ancestors, modified text and build numbers, serial dispatch matches graphlib per input')
           if __name__=='__main__':main()
           PY
           pixi run python -u verify_ready.py
